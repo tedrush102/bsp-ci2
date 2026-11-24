@@ -65,7 +65,14 @@ need = ['bs_hb_ping', 'bs_killswitch', 'bs_http_get_ex', 'g_hb_ok', 'g_hb_miss',
         # ★ v6.5 版本跃迁自愈（版本哨兵 + 按版本幂等注入）
         'bs_verwatch', 'VERWATCH_TICK_SECS', 'VERWATCH_RETRY_EVERY', 'g_mh_ver',
         'g_mh_miss', 'g_mh_try', 'bs_mh_has', 'bs_verhex_to_bytes',
-        'ver changed', 'hold old',
+        'ver changed',
+        # ★ v6.95 清理：'hold old' 断言已过时（_cirepo 对应日志改为
+        #   "builtin fallback HIT"/"no builtin, retry later"），换成现役标记。
+        'builtin fallback HIT', 'no builtin, retry later',
+        # ★ v6.96 center-stop sync evidence (8235 root cure)
+        'bs_center_stop_thunk', 'bs_install_center_stop_hook',
+        'OFF_OPERATE_STOP_BL', 'g_center_stop_ts',
+        'center stop operate captured', 'sync evidence armed',
         # ★ v6.6 主动跟版（云端 /ver + /script/beta.so 落盘）
         'bs_so_sync_once', 'bs_so_sync_thread', 'bs_write_file_atomic',
         'bs_json_pick_ver', 'bs_json_has_true', 'SO_VER_PATH',

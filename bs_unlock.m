@@ -733,6 +733,11 @@ extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task,
 
 #define FN_SET_OPER   0xd8a0    // void _set_user_script_operate(int)
 #define FN_SET_ONION  0x4914    // void _set_script_onion_data(NSString *name, NSString *code)
+// ★ v6.96：中控 operate 消息总入口（IDA 带符号：_bb_agent_process_operate_script
+//   @vmaddr 0x10000e65c，size 0x90；agent.stock md5 2d8560886bbbb57e8c57cff93b86e5aa）
+#define OFF_OPERATE_STOP_BL     0xe6bc   // stop 分发点：BL _bb_stop_script_impl（cmd==0 分支）
+#define FN_BB_STOP_SCRIPT_IMPL  0xd524   // void _bb_stop_script_impl(void) —— 无参
+#define OFF_SCRIPT_RUN_FLAG     0x53095  // g_bb_script_run（= OFF_RUN，同一全局）
 // ★ v6.91 C 方案：模块直接执行原语（re-agent ANALYSIS_load_script.md §7 速查）
 #define FN_BB_LOAD_SCRIPT      0xc1bc  // int bb_load_script(void) —— 0 参（调用点 0xd4e4 实测不设 x0）
 #define FN_BB_LOAD_ONE_MODULE  0xb948  // int bb_load_one_module(const char *name, const char *code)
@@ -1075,10 +1080,24 @@ static unsigned g_prj_ver_lo = 0;
 //   天然无振荡。据此撤销健康跳过：healthy 与 unhealthy 两路统一走 act=new
 //   收养，日志区分来源（cloud rebind wins / local card unhealthy）。
 //   安全闸不变：300s 同卡冷却 + code=7 被踢卡不自动试。
+// ★★★★★ v6.96（2026-11-24，8235 现场根治）：中控停止同步取证 —— 「停了又自己跑」根治。
+//   8235（bspath 2.47 / dylib v6.95）实证：中控下发停止后 vendor agent 又自己
+//   `agent run script`。根因：人停判定（kind=2）唯一证据是停止时刻 agent.log
+//   4KB 窗口里的 `begin process operate script msg`，而 8235 的停止时刻恰逢
+//   agent.log 盲区（11/23 01:50→11/24 20:07 整段无日志，疑轮转/截断）→
+//   取证失败 → 判自停 → [ar] 放行 → vendor 每 60s tick 自动跑赢。
+//   根治：hook agent+0xe65c（bb_agent_process_operate_script，IDA 带符号逆向）
+//   的 stop 分发点 —— 0xe6bc 处 `BL _bb_stop_script_impl`（cmd=bytes[6]==0 分支，
+//   IDA 伪代码实锤）重定向到我们的 thunk：记录时间戳 + 立即落 .bs_userstop，
+//   再回调原 impl。该调用点只在「中控操作消息」路径上 —— 我们自己的 killswitch
+//   走 set_user_script_operate(+0xd8a0)，不经过 handler，二者天然区分（零误判）。
+//   同步证据优先于一切日志取证（bs_ar_stop_kind 顶部短路返回 2）。
+//   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
+//   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.95p"
+  #define BS_DYLIB_VER     "v6.96p"
 #else
-  #define BS_DYLIB_VER     "v6.95"
+  #define BS_DYLIB_VER     "v6.96"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -6637,7 +6656,21 @@ static void bs_ar_write(const bs_ar_t *a, const char *why) {
 //   报错签名（→4，取窗口内最后一条且须晚于最后一次 run） > 其余（→2）
 // 说明：`recv rep key failed` 每 ~2min 一次属正常尾巴，**不能**作为厂商判据；
 //       只有 `recv auth failed`（30s 等不到 80）才代表授权链路真的坏了。
+// ★ v6.96 前置声明：定义见 bs_center_stop_thunk 区（中控停止同步证据，agent 进程内）
+static volatile long g_center_stop_ts;
+
 static int bs_ar_stop_kind(const char *path, long want) {
+    // ★★★★★ v6.96：同步证据最高优先 —— agent+0xe6bc hook 已捕获中控 operate stop
+    //   刚刚流过设备（watchdog tick=2s，跳变观察延迟 ≤2s，窗口 15s 足够覆盖）。
+    //   8235 实证（2026-11-24）：停止时刻恰逢 agent.log 盲区（轮转/截断），日志
+    //   窗口取证取不到 operate 行 → 误判自停 → [ar] 放行 → vendor 自动跑赢。
+    //   同步证据不依赖任何盘上日志，盲区再也骗不了分类器。
+    //   注意：只覆盖「停止后一小段时间内的分类」；[ar] 几分钟后的 live 复查走老
+    //   日志路径即可（此时 .bs_userstop 已由 thunk 立即落盘，us_latched 已锁）。
+    if (g_center_stop_ts) {
+        long age = (long)time(NULL) - g_center_stop_ts;
+        if (age >= 0 && age <= 15) return 2;
+    }
     int fd = open(path, O_RDONLY);
     if (fd < 0) return 0;
     struct stat sb;
@@ -9596,6 +9629,83 @@ static void bs_install_state_hook(uintptr_t base) {
     }
 }
 
+// ---------------------------------------------------------------- ★★★ v6.96：中控停止同步取证 hook
+//
+// 目标指令：agent+0xe6bc `BL _bb_stop_script_impl`
+//   （bb_agent_process_operate_script 内，payload bytes[6]==0 分支，IDA 实锤：
+//      0xe6bc BL impl → 0xe6c0 ADRP → 0xe6c4 STRB WZR,[g_bb_script_run] → 0xe6c8 收尾）
+//
+// 为什么安全：
+//   · 该调用点只在「中控操作消息 cmd==0（停止）」路径上。我们自己的 killswitch
+//     走 set_user_script_operate(+0xd8a0)（bs_killswitch:4147），不经 handler；
+//     厂商因错停（run script error）走的是 impl 的其他调用方 —— 都不会进 thunk。
+//     ⇒ thunk 触发 = 100% 中控下发停止，零误判源。
+//   · thunk 是普通 C 函数：BL 已把 LR 设成 0xe6c0，thunk 正常收尾后控制流
+//     回到 0xe6c0（ADRP+STRB 继续把 g_bb_script_run 清 0 —— 厂商语义原样保留）；
+//     x19/x20/x29/x30 按 AAPCS 由编译器保护，调用方不依赖任何 caller-saved。
+//   · 安装前校验 0xe6bc 现值 == BL(impl) 编码；不符（厂商换版/偏移漂移）即放弃，
+//     日志回退老日志取证路径。
+//
+// 已知边界：BL 立即数范围 ±128MB —— dylib 与主程序映射距离超限时放弃安装
+//   （运行时实测差值并记日志；iOS 主程序与注入 dylib 常态在同区域，实际可达）。
+
+static volatile long g_center_stop_ts = 0;   // 中控 operate stop 最近一次到达时刻（0=从未）
+static uintptr_t     g_bb_stop_impl_jmp = 0;  // bb_stop_script_impl 绝对地址（thunk 内调）
+
+/// thunk 主体：同步证据 + 立即落闸，然后原样回调厂商 stop impl。
+/// 在厂商 socket 线程上执行：只在真正收到中控 operate stop 时进这里（低频）。
+static void bs_center_stop_thunk(void) {
+    long now = (long)time(NULL);
+    g_center_stop_ts = now;
+    bs_log("[ush] center stop operate captured (sync, t=%ld) -> latch now", now);
+    // 立即落盘闸门：不等 watchdog 2s 拍的 run 1->0 判定，也覆盖「脚本本来没在跑」
+    // 时中控也发停止的场景（无跳变可观测，老逻辑永远 latch 不上的洞）。
+    // 7 天 TTL 由 bs_us_mark_get 维护；中控再点「运行」时按老逻辑凭
+    // `begin process run script msg` 日志证据清闸（run 侧证据链不受本版影响）。
+    bs_us_mark_write("center stop operate (sync v6.96)");
+    if (g_bb_stop_impl_jmp)
+        ((void (*)(void))g_bb_stop_impl_jmp)();
+}
+
+/// 安装：重定向 agent+0xe6bc 的 BL。仅 unlock 模式调用（probe 真卡机绝不动厂商代码）。
+static void bs_install_center_stop_hook(uintptr_t base) {
+    static int installed = 0;
+    if (installed) return;
+    installed = 1;
+
+    uintptr_t site = base + OFF_OPERATE_STOP_BL;      // 0xe6bc
+    uintptr_t impl = base + FN_BB_STOP_SCRIPT_IMPL;   // 0xd524
+
+    uint32_t cur = *(volatile uint32_t *)site;
+    long d_impl = (long)(impl - site);
+    uint32_t expect = 0x94000000u | (uint32_t)(((d_impl >> 2) & 0x03ffffffu));
+    if (cur != expect) {
+        bs_log("[ush] abort: insn@0xe6bc=0x%08x expect BL=0x%08x "
+               "(agent build mismatch? offsets are for md5 2d856088...)",
+               cur, expect);
+        return;
+    }
+
+    uintptr_t thunk = (uintptr_t)&bs_center_stop_thunk;
+    long td = (long)(thunk - site);
+    const long BL_MAX = (1L << 26);                    // imm26，±128MB
+    if (td >= BL_MAX || td < -BL_MAX) {
+        bs_log("[ush] abort: thunk out of BL range (%ld MB) -> fallback to log-window",
+               td >> 20);
+        return;
+    }
+
+    g_bb_stop_impl_jmp = impl;
+    uint32_t bl_new = 0x94000000u | (uint32_t)(((td >> 2) & 0x03ffffffu));
+    if (bs_patch_text_word(site, bl_new) == 0) {
+        bs_log("[ush] center-stop hook OK: 0xe6bc BL impl -> BL bs_center_stop_thunk "
+               "(delta=%ld MB) -> sync evidence armed", td >> 20);
+    } else {
+        g_bb_stop_impl_jmp = 0;
+        bs_log("[ush] patch failed -> fallback to log-window evidence");
+    }
+}
+
 // ---------------------------------------------------------------- ★★★ v6.91 C 方案：模块直接执行进 VM
 // 与 setOnion 字典注入的本质区别：字典条目 vendor require 链永不引用（11-18 解包
 // 实锤），永远不执行；这里把模块源码当 vendor 模块直接执行，顶层 function 定义
@@ -10200,6 +10310,7 @@ static void *bs_cardwatch(void *arg) {
     bs_neutralize_vt_setter(base);                // ★ v6.23：厂商 setter 变空操作
     bs_neutralize_st_setter(base);                // ★ v6.42e：厂商 state 写入点 nop（同页累积）
     bs_install_state_hook(base);                  // ★ v6.85：hook bb_set_script_state 抓 Lua 错误串
+    bs_install_center_stop_hook(base);            // ★ v6.96：中控停止同步取证（8235 根治）
     // ★★★★★ v6.93（2026-11-18）：plan-C exec **禁用** —— v6.92 实测翻车根因定论。
     //   bb_load_one_module（vendor require 装载器 @+0xb948）对返回 nil 的 chunk 走
     //   pushboolean+pushvalue+setfield 路径且**全程无栈平衡**（capstone 实锤，
