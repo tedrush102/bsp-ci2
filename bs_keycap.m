@@ -78,7 +78,13 @@ static void kc_copy_file(const char *src, const char *dst) {
 static volatile long kc_last_key_ts = 0;
 static char kc_last_key_hex[129] = {0};
 
+static void kc_capture_key_src(int keyLen, const void *key, size_t dataInLength, const char *src);
+
 static void kc_capture_key(int keyLen, const void *key, size_t dataInLength) {
+    kc_capture_key_src(keyLen, key, dataInLength, "oneShot");
+}
+
+static void kc_capture_key_src(int keyLen, const void *key, size_t dataInLength, const char *src) {
     if (!key || keyLen <= 0 || keyLen > 64) return;
     const unsigned char *k = (const unsigned char *)key;
     char hex[129];
@@ -110,11 +116,11 @@ static void kc_capture_key(int keyLen, const void *key, size_t dataInLength) {
 
     char line[640];
     snprintf(line, sizeof(line),
-             "{\"type\":\"key\",\"ts\":%ld,\"keyLen\":%d,\"key\":\"%s\","
+             "{\"type\":\"key\",\"ts\":%ld,\"src\":\"%s\",\"keyLen\":%d,\"key\":\"%s\","
              "\"dataInLen\":%zu,\"ver\":\"%s\"}\n",
-             (long)now, keyLen, hex, dataInLength, verhex);
+             (long)now, src, keyLen, hex, dataInLength, verhex);
     kc_append(KC_JSON, line);
-    kc_log("KEY captured keyLen=%d dataInLen=%zu ver=%s", keyLen, dataInLength, verhex);
+    kc_log("KEY captured src=%s keyLen=%d dataInLen=%zu ver=%s", src, keyLen, dataInLength, verhex);
 }
 
 // ── CCCrypt interpose（原样放行，只旁观）────────────────────────────
@@ -131,6 +137,47 @@ static int kc_CCCrypt(int op, int alg, int options, const void *key,
                             dataInLength, dataOut, dataOutAvailable, dataOutMoved);
     if (op == kCCDecrypt && dataInLength > KC_THRESHOLD)
         kc_capture_key((int)keyLen, key, dataInLength);
+    return rc;
+}
+
+// ── CCCryptor 分步 API interpose（key 在 Create 参数里）─────────────
+static CCCryptorStatus (*g_orig_CCCryptorCreate)(CCOperation op, CCAlgorithm alg, CCPadding padding,
+                                                 const void *key, size_t keyLength,
+                                                 const void *iv, CCCryptorRef *cryptorRef);
+static CCCryptorStatus (*g_orig_CCCryptorCreateWithMode)(CCOperation op, CCMode mode, CCAlgorithm alg,
+                                                         CCPadding padding, const void *key, size_t keyLength,
+                                                         const void *iv, const void *tweak, size_t tweakLength,
+                                                         int numRounds, CCModeOptions options,
+                                                         CCCryptorRef *cryptorRef);
+static size_t (*g_orig_CCCryptorUpdate)(CCCryptorRef cryptorRef, const void *dataIn, size_t dataInLength,
+                                        void *dataOut, size_t dataOutAvailable, size_t *dataOutMoved);
+
+static CCCryptorStatus kc_CCCryptorCreate(CCOperation op, CCAlgorithm alg, CCPadding padding,
+                                          const void *key, size_t keyLength,
+                                          const void *iv, CCCryptorRef *cryptorRef) {
+    CCCryptorStatus rc = g_orig_CCCryptorCreate(op, alg, padding, key, keyLength, iv, cryptorRef);
+    if (key && (keyLength == 16 || keyLength == 24 || keyLength == 32))
+        kc_capture_key_src((int)keyLength, key, 0, "create");
+    return rc;
+}
+
+static CCCryptorStatus kc_CCCryptorCreateWithMode(CCOperation op, CCMode mode, CCAlgorithm alg,
+                                                  CCPadding padding, const void *key, size_t keyLength,
+                                                  const void *iv, const void *tweak, size_t tweakLength,
+                                                  int numRounds, CCModeOptions options,
+                                                  CCCryptorRef *cryptorRef) {
+    CCCryptorStatus rc = g_orig_CCCryptorCreateWithMode(op, mode, alg, padding, key, keyLength,
+                                                        iv, tweak, tweakLength, numRounds, options, cryptorRef);
+    if (key && (keyLength == 16 || keyLength == 24 || keyLength == 32))
+        kc_capture_key_src((int)keyLength, key, 0, "createWithMode");
+    return rc;
+}
+
+static size_t kc_CCCryptorUpdate(CCCCryptorRef cryptorRef, const void *dataIn, size_t dataInLength,
+                                 void *dataOut, size_t dataOutAvailable, size_t *dataOutMoved) {
+    size_t rc = g_orig_CCCryptorUpdate(cryptorRef, dataIn, dataInLength, dataOut, dataOutAvailable, dataOutMoved);
+    if (dataInLength > KC_THRESHOLD)
+        kc_log("UPDATE big-data dataInLen=%zu (key already captured at create)", dataInLength);
     return rc;
 }
 
@@ -191,17 +238,30 @@ static void kc_init(void) {
     mkdir(KC_SO_DIR, 0755);
     kc_log("keycap loaded (pid=%d)", getpid());
 
-    // 双保险 interpose（同 bs_unlock v6.21 模式）：fishhook + dyld_interpose
-    static struct rebinding rb;
-    rb.name = "CCCrypt";
-    rb.replacement = (void *)kc_CCCrypt;
-    rb.replaced = (void **)&g_orig_CCCrypt;
-    if (!g_orig_CCCrypt) {
+    // 双保险 interpose：fishhook（CCCrypt 全家族 4 函数）+ dyld_interpose
+    if (!g_orig_CCCrypt)
         g_orig_CCCrypt = (int (*)(int, int, int, const void *, size_t, const void *,
                                   const void *, size_t, void *, size_t, size_t *))
             dlsym(RTLD_DEFAULT, "CCCrypt");
-    }
-    rebind_symbols(&rb, 1);
+    if (!g_orig_CCCryptorCreate)
+        g_orig_CCCryptorCreate = (CCCryptorStatus (*)(CCOperation, CCAlgorithm, CCPadding, const void *,
+                                                      size_t, const void *, CCCryptorRef *))
+            dlsym(RTLD_DEFAULT, "CCCryptorCreate");
+    if (!g_orig_CCCryptorCreateWithMode)
+        g_orig_CCCryptorCreateWithMode = (CCCryptorStatus (*)(CCOperation, CCMode, CCAlgorithm, CCPadding,
+                                                              const void *, size_t, const void *, const void *,
+                                                              size_t, int, CCModeOptions, CCCryptorRef *))
+            dlsym(RTLD_DEFAULT, "CCCryptorCreateWithMode");
+    if (!g_orig_CCCryptorUpdate)
+        g_orig_CCCryptorUpdate = (size_t (*)(CCCryptorRef, const void *, size_t, void *, size_t, size_t *))
+            dlsym(RTLD_DEFAULT, "CCCryptorUpdate");
+    struct rebinding rbs[4] = {
+        { "CCCrypt",                 (void *)kc_CCCrypt,                 (void **)&g_orig_CCCrypt },
+        { "CCCryptorCreate",         (void *)kc_CCCryptorCreate,         (void **)&g_orig_CCCryptorCreate },
+        { "CCCryptorCreateWithMode", (void *)kc_CCCryptorCreateWithMode, (void **)&g_orig_CCCryptorCreateWithMode },
+        { "CCCryptorUpdate",         (void *)kc_CCCryptorUpdate,         (void **)&g_orig_CCCryptorUpdate },
+    };
+    rebind_symbols(rbs, 4);
 
     // dyld_interpose：全进程调用点生效（补 fishhook 跨镜像盲区）
     // 链接期不可见（libdyld 私有导出）→ dlsym 运行期解析
