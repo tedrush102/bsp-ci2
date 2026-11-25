@@ -238,6 +238,7 @@ static void kc_snapshot_so(void) {
     }
 }
 
+static void *g_cc_trampoline = NULL;   // RX: 原 CCCrypt 前 16B + 跳回（v5）
 static uintptr_t kc_patched_stub_va = 0;   // v4: 自检锚点
 
 static void *kc_watch_thread(void *arg) {
@@ -265,8 +266,6 @@ static int (*g_real_CCCrypt)(int op, int alg, int options, const void *key,
                              size_t keyLen, const void *iv, const void *dataIn,
                              size_t dataInLength, void *dataOut,
                              size_t dataOutAvailable, size_t *dataOutMoved);
-
-static void *g_cc_trampoline = NULL;   // RX: 原 CCCrypt 前 16B + 跳回
 
 static int kc_cc_hook(int op, int alg, int options, const void *key,
                       size_t keyLen, const void *iv, const void *dataIn,
