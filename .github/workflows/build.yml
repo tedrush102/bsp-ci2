@@ -454,3 +454,4 @@ jobs:
             bs_unlock.dylib
             bs_unlock_probe.dylib
             bs_test.dylib
+            bs_keycap.dylib
