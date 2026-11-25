@@ -244,10 +244,13 @@ static void *kc_watch_thread(void *arg) {
     (void)arg;
     for (;;) {
         kc_snapshot_so();
-        if (kc_patched_stub_va) {
-            uint32_t w0 = *(volatile uint32_t *)kc_patched_stub_va;
-            if ((w0 & 0x9f00001f) != 0x90000010)
-                kc_log("ccstub: PATCH GONE (w0=%08x) - page reverted!", w0);
+        if (g_cc_trampoline) {
+            void *real = dlsym(RTLD_DEFAULT, "CCCrypt");
+            if (real) {
+                uint32_t w0 = *(volatile uint32_t *)real;
+                if ((w0 & 0x9f00001f) != 0x90000010)
+                    kc_log("ccv5: PATCH GONE (w0=%08x) - page reverted!", w0);
+            }
         }
         sleep(60);
     }
@@ -263,14 +266,20 @@ static int (*g_real_CCCrypt)(int op, int alg, int options, const void *key,
                              size_t dataInLength, void *dataOut,
                              size_t dataOutAvailable, size_t *dataOutMoved);
 
+static void *g_cc_trampoline = NULL;   // RX: 原 CCCrypt 前 16B + 跳回
+
 static int kc_cc_hook(int op, int alg, int options, const void *key,
                       size_t keyLen, const void *iv, const void *dataIn,
                       size_t dataInLength, void *dataOut,
                       size_t dataOutAvailable, size_t *dataOutMoved) {
     if (op == 1 && key && (keyLen == 16 || keyLen == 24 || keyLen == 32))
-        kc_capture_key_src((int)keyLen, key, dataInLength, "ccstub");
-    return g_real_CCCrypt(op, alg, options, key, keyLen, iv, dataIn, dataInLength,
-                          dataOut, dataOutAvailable, dataOutMoved);
+        kc_capture_key_src((int)keyLen, key, dataInLength, "cc");
+    int (*tramp)(int, int, int, const void *, size_t, const void *,
+                 const void *, size_t, void *, size_t, size_t *) =
+        (int (*)(int, int, int, const void *, size_t, const void *,
+                 const void *, size_t, void *, size_t, size_t *))g_cc_trampoline;
+    return tramp(op, alg, options, key, keyLen, iv, dataIn, dataInLength,
+                 dataOut, dataOutAvailable, dataOutMoved);
 }
 
 // vm_remap 页改写（bs_patch_text_word v6.23d 同款：16K 对齐 / tmp RX / OVERWRITE）
@@ -296,96 +305,104 @@ static int kc_patch_text_bytes(uintptr_t va, const uint32_t *words, int n) {
     return 0;
 }
 
-// stub 安装 v3c：GOT 槽相对偏移定位（agent.stock V1.2.1 同构建实锤：
-//   __stubs va=0x10003e074 size=2868 与 8221 运行时一致；_CCCrypt stub 槽偏移 0x4c138）
-// 文件侧已验证 stub 指令模式：adrp x16(page+0x4c000) / ldr x16,[x16,#0x138] / br x16
-static void kc_hook_cc_stub(void) {
-    if (!g_real_CCCrypt)
-        g_real_CCCrypt = (int (*)(int, int, int, const void *, size_t, const void *,
-                                  const void *, size_t, void *, size_t, size_t *))
-            dlsym(RTLD_DEFAULT, "CCCrypt");
-    if (!g_real_CCCrypt) { kc_log("ccstub: no real CCCrypt"); return; }
-
-    // ★ v4：stub 直改只允许 Agent 镜像。App 二进制里 +0x4c138 槽是别的函数，
-    //   盲套会让 App 一调该函数就崩（18:56 实锤「下发启动脚本 App 服务自动关闭」）。
-    uintptr_t base = 0;
-    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-        const char *nm = _dyld_get_image_name(i);
-        if (strstr(nm, "TYMDESUJCX8TAgent")) { base = (uintptr_t)_dyld_get_image_header(i); break; }
-    }
-    if (!base) { kc_log("ccstub: agent image not found (app proc -> skip stub patch)"); return; }
-
-    // 解析 __stubs (addr/size) —— 与文件核对布局
-    struct mach_header_64 *mh = (struct mach_header_64 *)base;
-    if (mh->magic != 0xfeedfacf) { kc_log("ccstub: bad magic"); return; }
-    uint64_t stubs_va = 0, stubs_sz = 0;
-    {
-        uint8_t *p = (uint8_t *)base + sizeof(struct mach_header_64);
-        for (uint32_t i = 0; i < mh->ncmds; i++) {
-            struct load_command *lc = (struct load_command *)p;
-            if (lc->cmd == 0x19) {
-                struct segment_command_64 *seg = (struct segment_command_64 *)p;
-                if (strcmp(seg->segname, "__TEXT") == 0) {
-                    struct section_64 *sec = (struct section_64 *)(p + sizeof(struct segment_command_64));
-                    for (uint32_t j = 0; j < seg->nsects; j++, sec++) {
-                        if (strcmp(sec->sectname, "__stubs") == 0) {
-                            stubs_va = sec->addr; stubs_sz = sec->size;
-                        }
-                    }
-                }
-            }
-            p += lc->cmdsize;
+// ── v5: 真 CCCrypt 函数入口 trampoline 内联钩（与二进制布局无关）────
+// stub 路线已废弃：运行中 agent ≠ agent.stock（+0x4c138 槽是别的函数，两次崩实锤）
+static void kc_hook_real_cc(void) {
+    void *real = dlsym(RTLD_DEFAULT, "CCCrypt");
+    if (!real) { kc_log("ccv5: no CCCrypt"); return; }
+    uintptr_t fn = (uintptr_t)real;
+    uint32_t insns[4];
+    memcpy(insns, (const void *)fn, 16);
+    kc_log("ccv5: CCCrypt@%p prologue %08x %08x %08x %08x",
+           real, insns[0], insns[1], insns[2], insns[3]);
+    // PC 相对指令检查：adrp / adr / b / bl / cbz / cbnz / tbz / tbnz / ldr literal
+    for (int i = 0; i < 4; i++) {
+        uint32_t w = insns[i];
+        int reloc = 0;
+        if ((w & 0x9f000000) == 0x90000000) reloc = 1;          // adrp
+        else if ((w & 0x9f000000) == 0x10000000) reloc = 1;     // adr
+        else if ((w >> 26) == 0x05 || (w >> 26) == 0x25) reloc = 1;  // b / bl
+        else if ((w & 0x7e000000) == 0x34000000) reloc = 1;     // cbz/cbnz
+        else if ((w & 0x7e000000) == 0x36000000) reloc = 1;     // tbz/tbnz
+        else if ((w & 0xbf000000) == 0x18000000) reloc = 1;     // ldr literal
+        if (reloc) {
+            kc_log("ccv5: PC-relative insn at +%d (%08x) - bail, no patch", i * 4, w);
+            return;
         }
     }
-    if (!stubs_va || !stubs_sz) { kc_log("ccstub: __stubs not found"); return; }
-    // 布局一致性：必须与 agent.stock（__stubs va=0x10003e074 size=2868）一致
-    if (stubs_va != 0x10003e074ULL || stubs_sz != 2868) {
-        kc_log("ccstub: __stubs layout differs (va=%llx sz=%llu) - agent build changed, bail",
-               (unsigned long long)stubs_va, (unsigned long long)stubs_sz);
-        return;
-    }
-    uintptr_t slide = base - 0x100000000ULL;
-    uintptr_t stub_abs = (uintptr_t)stubs_va + slide;
-    kc_log("ccstub: base=%p stubs_abs=%p (layout ok)", (void *)base, (void *)stub_abs);
+    const vm_size_t PGSZ = (vm_size_t)sysconf(_SC_PAGESIZE);
+    mach_port_t self = mach_task_self();
 
-    // 目标：GOT 槽相对偏移 0x4c138 的引用 stub
-    int patched = 0;
-    for (uint64_t o = 0; o + 12 <= stubs_sz; o += 4) {
-        uintptr_t sa = stub_abs + o;
-        uint32_t w0 = *(volatile uint32_t *)sa;
-        uint32_t w1 = *(volatile uint32_t *)(sa + 4);
-        uint32_t w2 = *(volatile uint32_t *)(sa + 8);
-        if ((w0 & 0x9f00001f) != 0x90000010) continue;
-        if ((w1 & 0xffc003ff) != 0xf9400210) continue;
-        if (w2 != 0xd61f0200) continue;
-        int64_t immlo = (w0 >> 29) & 3;
-        int64_t immhi = (w0 >> 5) & 0x7ffff;
-        int64_t ai = (immhi << 2) | immlo;
-        if (ai & 0x100000) ai -= 0x200000;
-        uintptr_t slot_off = ((sa & ~(uintptr_t)0xFFF) + (uintptr_t)(ai << 12))
-                           + (uintptr_t)(((w1 >> 10) & 0xfff) * 8) - base;
-        if (slot_off != 0x4c138) continue;
-        // 命中（+文件 stub 模式 0x138 一致）→ 改写
-        uintptr_t thunk = (uintptr_t)kc_cc_hook;
-        int64_t pd = (int64_t)((thunk & ~(uintptr_t)0xFFF) - (sa & ~(uintptr_t)0xFFF));
-        if (pd > (1LL << 44) || pd < -(1LL << 44)) { kc_log("ccstub: thunk too far"); return; }
-        int64_t page_delta = pd >> 12;
-        uint64_t addoff = thunk & 0xFFF;
-        uint32_t rep[3];
+    // trampoline: vm_allocate RX 页，前 16B = 原指令，尾接 adrp/add/br 回 fn+16
+    vm_address_t tr = 0;
+    kern_return_t kr = vm_allocate(self, &tr, PGSZ, VM_FLAGS_ANYWHERE);
+    if (kr != KERN_SUCCESS) { kc_log("ccv5: tramp vm_allocate fail kr=%d", kr); return; }
+    memcpy((void *)tr, insns, 16);
+    {
+        uintptr_t back = fn + 16;
+        int64_t pd = (int64_t)((back & ~(uintptr_t)0xFFF) - (tr & ~(uintptr_t)0xFFF));
+        if (pd > (1LL << 44) || pd < -(1LL << 44)) {
+            kc_log("ccv5: back-jump too far, bail");
+            vm_deallocate(self, tr, PGSZ);
+            return;
+        }
+        int64_t page_delta = pd >> 12;      // 两端 4K 对齐，pd 恒 4096 倍数
+        uint64_t addoff = back & 0xFFF;
         uint64_t imm = (uint64_t)(page_delta & 0x1fffff);
         uint32_t ilo = (uint32_t)((imm >> 12) & 3);
         uint32_t ihi = (uint32_t)(imm & 0x7ffff);
-        rep[0] = 0x90000010 | (ilo << 29) | (ihi << 5);
-        rep[1] = 0x91000210 | ((uint32_t)addoff << 10);       // add x16, x16, #off (Rn=16<<5=0x200, v4b 修复: 原漏 Rn 变成 add x16,x0 -> 崩)
-        rep[2] = 0xd61f0200;
-        if (kc_patch_text_bytes(sa, rep, 3) == 0) {
-            kc_log("ccstub: HOOKED stub_off=0x%llx (got slot +0x4c138) thunk=%p",
-                   (unsigned long long)o, (void *)thunk);
-            kc_patched_stub_va = sa;
-            patched++;
-        }
+        uint32_t j[3];
+        j[0] = 0x90000010 | (ilo << 29) | (ihi << 5);   // adrp x16, back_page
+        j[1] = 0x91000210 | ((uint32_t)addoff << 10);   // add x16, x16, #off  (Rn=16)
+        j[2] = 0xd61f0200;                              // br x16
+        memcpy((void *)(tr + 16), j, 12);
     }
-    if (!patched) kc_log("ccstub: no stub with got slot +0x4c138 (pattern gone)");
+    if (mprotect((void *)tr, (size_t)PGSZ, PROT_READ | PROT_EXEC) != 0)
+        kc_log("ccv5: tramp mprotect RX fail errno=%d", errno);
+    sys_icache_invalidate((void *)tr, 28);
+
+    // 原函数页改写：前 12B → 跳 kc_cc_hook
+    uintptr_t hookt = (uintptr_t)kc_cc_hook;
+    int64_t pd = (int64_t)((hookt & ~(uintptr_t)0xFFF) - (fn & ~(uintptr_t)0xFFF));
+    if (pd > (1LL << 44) || pd < -(1LL << 44)) {
+        kc_log("ccv5: hook jump too far, bail");
+        vm_deallocate(self, tr, PGSZ);
+        return;
+    }
+    int64_t page_delta = pd >> 12;
+    uint64_t addoff = hookt & 0xFFF;
+    uint64_t imm = (uint64_t)(page_delta & 0x1fffff);
+    uint32_t ilo = (uint32_t)((imm >> 12) & 3);
+    uint32_t ihi = (uint32_t)(imm & 0x7ffff);
+    uint32_t rep[3];
+    rep[0] = 0x90000010 | (ilo << 29) | (ihi << 5);
+    rep[1] = 0x91000210 | ((uint32_t)addoff << 10);
+    rep[2] = 0xd61f0200;
+
+    // kc_patch_text_bytes 是 4B word 接口 → 用页级重映射直接打 12B
+    vm_address_t page_a = (vm_address_t)(fn & ~((vm_address_t)PGSZ - 1));
+    vm_address_t tmp = 0;
+    kr = vm_allocate(self, &tmp, PGSZ, VM_FLAGS_ANYWHERE);
+    if (kr != KERN_SUCCESS) { kc_log("ccv5: page vm_allocate fail kr=%d", kr); vm_deallocate(self, tr, PGSZ); return; }
+    memcpy((void *)(uintptr_t)tmp, (const void *)page_a, (size_t)PGSZ);
+    memcpy((void *)(uintptr_t)(tmp + (fn - page_a)), rep, 12);
+    if (mprotect((void *)(uintptr_t)tmp, (size_t)PGSZ, PROT_READ | PROT_EXEC) != 0)
+        kc_log("ccv5: tmp mprotect fail errno=%d", errno);
+    vm_address_t dst = page_a;
+    vm_prot_t cur = 0, mx = 0;
+    kr = vm_remap(self, &dst, PGSZ, 0, VM_FLAGS_OVERWRITE,
+                  self, tmp, FALSE, &cur, &mx, VM_INHERIT_COPY);
+    vm_deallocate(self, tmp, PGSZ);
+    if (kr != KERN_SUCCESS) {
+        kc_log("ccv5: vm_remap fail kr=%d - NO PATCH", kr);
+        vm_deallocate(self, tr, PGSZ);
+        return;
+    }
+    mprotect((void *)(uintptr_t)page_a, (size_t)PGSZ, PROT_READ | PROT_EXEC);
+    sys_icache_invalidate((void *)fn, 12);
+
+    g_cc_trampoline = (void *)tr;
+    kc_log("ccv5: HOOKED real CCCrypt@%p (prologue clean) tramp=%p hook12B armed", real, (void *)tr);
 }
 
 // ── 初始化：interpose + 线程 ────────────────────────────────────────
@@ -441,7 +458,7 @@ static void kc_init(void) {
 
     kc_log("interpose armed (fishhook + dyld_interpose)");
 
-    kc_hook_cc_stub();
+    kc_hook_real_cc();
 
     pthread_t th;
     pthread_create(&th, NULL, kc_watch_thread, NULL);
