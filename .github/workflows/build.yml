@@ -33,6 +33,14 @@ jobs:
             -install_name @rpath/bs_test.dylib \
             bs_test.m -o bs_test.dylib
           codesign -f -s - bs_test.dylib
+      # ★ 2026-11-25：真卡机 beta.so/key 收割器（keycap，csws/sjz 通用只读观察者）
+      - name: Build bs_keycap.dylib
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -O2 \
+            -miphoneos-version-min=13.0 \
+            -install_name @rpath/bs_keycap.dylib \
+            bs_keycap.m fishhook.c -o bs_keycap.dylib
+          codesign -f -s - bs_keycap.dylib
       # ★ v6.40：断网恢复自启的状态机回归（不依赖真机，纯逻辑仿真）
       #   断言 A 组：断网 3min/10min/1h 恢复后 [ar] 都能自己接上（含 disarm 链路）
       #   断言 B 组：v6.38 与 v6.39 必须都复现「永不恢复」，证明这条 bug 真存在

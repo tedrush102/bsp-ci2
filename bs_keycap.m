@@ -1,0 +1,220 @@
+// bs_keycap.m — 真卡机 beta.so/key 收割器（只读观察者）
+//
+// 用途：注入厂商 Agent 进程（roothide/rootful TweakInject），被动观察
+//       CCCrypt 解密 beta.so 容器时使用的 key，连同 beta.so 版本变化
+//       一起落盘 /var/mobile/Media/.bs_harvest/，供收割方通过
+//       MatisuXCS /api/readfile 轮询取走。
+//
+// 铁律：只读观察者 —— 不改任何厂商行为、不拦截不阻断、原调用原样放行。
+//       csws / sjz 通用（钩的是解密动作本身，与项目无关）。
+//
+// 落盘文件：
+//   .bs_harvest/keycap.json      JSONL：每次大缓冲解密的 key 记录（去重）
+//   .bs_harvest/keycap.log       人读日志
+//   .bs_harvest/so/beta_<md5_8>.so  beta.so 版本变化时的归档副本
+//   .bs_harvest/so/harvest.json  JSONL：beta.so 版本变化记录（md5/size/verhex）
+//
+// 注入方式：TweakInject（bs_keycap.plist 过滤 BetaScreenTYMDESUJCX8TAgent）。
+// 构建期无任何 bspath 逻辑依赖，独立编译。
+
+#import <CommonCrypto/CommonCrypto.h>
+#import <CommonCrypto/CommonDigest.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+#include "fishhook.h"
+
+#define KC_DIR     "/var/mobile/Media/.bs_harvest"
+#define KC_SO_DIR  KC_DIR "/so"
+#define KC_JSON    KC_DIR "/keycap.json"
+#define KC_HARVEST KC_SO_DIR "/harvest.json"
+#define KC_LOG     KC_DIR "/keycap.log"
+#define KC_THRESHOLD 100000   // beta.so 容器体量级（010803=124839 / 010804=126110）
+
+// ── 落盘工具 ─────────────────────────────────────────────────────────
+static void kc_append(const char *path, const char *text) {
+    FILE *f = fopen(path, "a");
+    if (!f) return;
+    fputs(text, f);
+    fclose(f);
+}
+
+static void kc_log(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    time_t t = time(NULL);
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    char line[640];
+    snprintf(line, sizeof(line), "[%04d/%02d/%02d %02d:%02d:%02d] %s\n",
+             tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+             tmv.tm_hour, tmv.tm_min, tmv.tm_sec, buf);
+    kc_append(KC_LOG, line);
+}
+
+static void kc_copy_file(const char *src, const char *dst) {
+    FILE *in = fopen(src, "rb");
+    if (!in) return;
+    FILE *out = fopen(dst, "wb");
+    if (!out) { fclose(in); return; }
+    char buf[16384];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, n, out);
+    fclose(in);
+    fclose(out);
+}
+
+// ── key 捕获（CCCrypt interpose 调我）───────────────────────────────
+static volatile long kc_last_key_ts = 0;
+static char kc_last_key_hex[129] = {0};
+
+static void kc_capture_key(int keyLen, const void *key, size_t dataInLength) {
+    if (!key || keyLen <= 0 || keyLen > 64) return;
+    const unsigned char *k = (const unsigned char *)key;
+    char hex[129];
+    for (int i = 0; i < keyLen; i++) snprintf(hex + i * 2, 3, "%02x", k[i]);
+    hex[keyLen * 2] = 0;
+
+    // 去重：同 key 5 分钟内只记一次
+    time_t now = time(NULL);
+    if (strcmp(hex, kc_last_key_hex) == 0 && (now - kc_last_key_ts) < 300) return;
+    strncpy(kc_last_key_hex, hex, sizeof(kc_last_key_hex) - 1);
+    kc_last_key_ts = now;
+
+    // beta.so 版本头（抓 key 时顺手记版本）
+    char verhex[16] = {0};
+    const char *soPaths[] = {
+        "/var/mobile/Media/BetaScreenTYMDESUJCX8T/beta.so",
+        "/var/mobile/.bsp/work/beta.so"
+    };
+    char soSeen[512] = {0};
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(soPaths[i], "rb");
+        if (!f) continue;
+        unsigned char h[4] = {0};
+        if (fread(h, 1, 4, f) == 4)
+            snprintf(verhex, sizeof(verhex), "%02x%02x%02x%02x", h[0], h[1], h[2], h[3]);
+        fclose(f);
+        break;
+    }
+
+    char line[640];
+    snprintf(line, sizeof(line),
+             "{\"type\":\"key\",\"ts\":%ld,\"keyLen\":%d,\"key\":\"%s\","
+             "\"dataInLen\":%zu,\"ver\":\"%s\"}\n",
+             (long)now, keyLen, hex, dataInLength, verhex);
+    kc_append(KC_JSON, line);
+    kc_log("KEY captured keyLen=%d dataInLen=%zu ver=%s", keyLen, dataInLength, verhex);
+}
+
+// ── CCCrypt interpose（原样放行，只旁观）────────────────────────────
+static int (*g_orig_CCCrypt)(int op, int alg, int options, const void *key,
+                             size_t keyLen, const void *iv, const void *dataIn,
+                             size_t dataInLength, void *dataOut,
+                             size_t dataOutAvailable, size_t *dataOutMoved);
+
+static int kc_CCCrypt(int op, int alg, int options, const void *key,
+                      size_t keyLen, const void *iv, const void *dataIn,
+                      size_t dataInLength, void *dataOut,
+                      size_t dataOutAvailable, size_t *dataOutMoved) {
+    int rc = g_orig_CCCrypt(op, alg, options, key, keyLen, iv, dataIn,
+                            dataInLength, dataOut, dataOutAvailable, dataOutMoved);
+    if (op == kCCDecrypt && dataInLength > KC_THRESHOLD)
+        kc_capture_key((int)keyLen, key, dataInLength);
+    return rc;
+}
+
+// ── beta.so 看门狗线程（60s 轮询，md5 变化即归档）───────────────────
+static void kc_snapshot_so(void) {
+    const char *soPaths[] = {
+        "/var/mobile/Media/BetaScreenTYMDESUJCX8T/beta.so",
+        "/var/mobile/.bsp/work/beta.so"
+    };
+    static char last_md5[3][33] = {{0},{0},{0}};
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(soPaths[i], "rb");
+        if (!f) continue;
+        unsigned char md[16];
+        size_t total = 0;
+        CC_MD5_CTX ctx;
+        CC_MD5_Init(&ctx);
+        unsigned char buf[16384];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) { CC_MD5_Update(&ctx, buf, (unsigned int)n); total += n; }
+        fclose(f);
+        CC_MD5_Final(md, &ctx);
+        char md5hex[33];
+        for (int j = 0; j < 16; j++) snprintf(md5hex + j * 2, 3, "%02x", md[j]);
+        if (strcmp(md5hex, last_md5[i]) == 0) continue;
+
+        // 变化（或首见）→ 归档 + 记录
+        char verhex[16] = {0};
+        FILE *hf = fopen(soPaths[i], "rb");
+        if (hf) { unsigned char h[4]; if (fread(h, 1, 4, hf) == 4) snprintf(verhex, 16, "%02x%02x%02x%02x", h[0], h[1], h[2], h[3]); fclose(hf); }
+        char dst[256];
+        snprintf(dst, sizeof(dst), KC_SO_DIR "/beta_%s_%s.so", verhex, md5hex);
+        kc_copy_file(soPaths[i], dst);
+        char line[512];
+        snprintf(line, sizeof(line),
+                 "{\"type\":\"so\",\"ts\":%ld,\"ver\":\"%s\",\"md5\":\"%s\",\"size\":%zu,\"src\":\"%s\"}\n",
+                 (long)time(NULL), verhex, md5hex, total, soPaths[i]);
+        kc_append(KC_HARVEST, line);
+        kc_log("SO changed: ver=%s md5=%s size=%zu src=%s -> archived",
+               verhex, md5hex, total, soPaths[i]);
+        strncpy(last_md5[i], md5hex, 32);
+    }
+}
+
+static void *kc_watch_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        kc_snapshot_so();
+        sleep(60);
+    }
+    return NULL;
+}
+
+// ── 初始化：interpose + 线程 ────────────────────────────────────────
+static void kc_init(void) __attribute__((constructor));
+static void kc_init(void) {
+    mkdir(KC_DIR, 0755);
+    mkdir(KC_SO_DIR, 0755);
+    kc_log("keycap loaded (pid=%d)", getpid());
+
+    // 双保险 interpose（同 bs_unlock v6.21 模式）：fishhook + dyld_interpose
+    static struct rebinding rb;
+    rb.name = "CCCrypt";
+    rb.replacement = (void *)kc_CCCrypt;
+    rb.replaced = (void **)&g_orig_CCCrypt;
+    if (!g_orig_CCCrypt) {
+        g_orig_CCCrypt = (int (*)(int, int, int, const void *, size_t, const void *,
+                                  const void *, size_t, void *, size_t, size_t *))
+            dlsym(RTLD_DEFAULT, "CCCrypt");
+    }
+    rebind_symbols(&rb, 1);
+
+    // dyld_interpose：全进程调用点生效（补 fishhook 跨镜像盲区）
+    extern void dyld_interpose(const struct mach_header *mh,
+                               const struct rebinding rebindings[], size_t count);
+    const struct mach_header *mh = NULL;
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (strstr(name, "BetaScreenTYMDESUJCX8TAgent")) { mh = _dyld_get_image_header(i); break; }
+    }
+    struct rebinding rb2 = { "CCCrypt", (void *)kc_CCCrypt, NULL };
+    dyld_interpose(mh, &rb2, 1);
+
+    kc_log("interpose armed (fishhook + dyld_interpose)");
+
+    pthread_t th;
+    pthread_create(&th, NULL, kc_watch_thread, NULL);
+    pthread_detach(th);
+}
