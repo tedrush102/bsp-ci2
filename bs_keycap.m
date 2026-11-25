@@ -18,6 +18,9 @@
 // 构建期无任何 bspath 逻辑依赖，独立编译。
 
 #import <CommonCrypto/CommonCrypto.h>
+#include <sys/mman.h>
+#include <errno.h>
+#include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #import <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
