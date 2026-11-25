@@ -88,6 +88,17 @@ static void kc_capture_key(int keyLen, const void *key, size_t dataInLength) {
     kc_capture_key_src(keyLen, key, dataInLength, "oneShot");
 }
 
+static const char *kc_proc_role(void) {
+    static char role[16] = {0};
+    if (!role[0]) {
+        struct mach_header_64 *h = (struct mach_header_64 *)_dyld_get_image_header(0);
+        const char *nm = h ? _dyld_get_image_name(0) : "";
+        if (strstr(nm, "Agent")) snprintf(role, sizeof(role), "agent");
+        else snprintf(role, sizeof(role), "app");
+    }
+    return role;
+}
+
 static void kc_capture_key_src(int keyLen, const void *key, size_t dataInLength, const char *src) {
     if (!key || keyLen <= 0 || keyLen > 64) return;
     const unsigned char *k = (const unsigned char *)key;
@@ -120,11 +131,12 @@ static void kc_capture_key_src(int keyLen, const void *key, size_t dataInLength,
 
     char line[640];
     snprintf(line, sizeof(line),
-             "{\"type\":\"key\",\"ts\":%ld,\"src\":\"%s\",\"keyLen\":%d,\"key\":\"%s\","
+             "{\"type\":\"key\",\"ts\":%ld,\"img\":\"%s\",\"src\":\"%s\",\"keyLen\":%d,\"key\":\"%s\","
              "\"dataInLen\":%zu,\"ver\":\"%s\"}\n",
-             (long)now, src, keyLen, hex, dataInLength, verhex);
+             (long)now, kc_proc_role(), src, keyLen, hex, dataInLength, verhex);
     kc_append(KC_JSON, line);
-    kc_log("KEY captured src=%s keyLen=%d dataInLen=%zu ver=%s", src, keyLen, dataInLength, verhex);
+    kc_log("KEY captured img=%s src=%s keyLen=%d dataInLen=%zu ver=%s",
+           kc_proc_role(), src, keyLen, dataInLength, verhex);
 }
 
 // ── CCCrypt interpose（原样放行，只旁观）────────────────────────────
@@ -226,10 +238,17 @@ static void kc_snapshot_so(void) {
     }
 }
 
+static uintptr_t kc_patched_stub_va = 0;   // v4: 自检锚点
+
 static void *kc_watch_thread(void *arg) {
     (void)arg;
     for (;;) {
         kc_snapshot_so();
+        if (kc_patched_stub_va) {
+            uint32_t w0 = *(volatile uint32_t *)kc_patched_stub_va;
+            if ((w0 & 0x9f00001f) != 0x90000010)
+                kc_log("ccstub: PATCH GONE (w0=%08x) - page reverted!", w0);
+        }
         sleep(60);
     }
     return NULL;
@@ -287,16 +306,14 @@ static void kc_hook_cc_stub(void) {
             dlsym(RTLD_DEFAULT, "CCCrypt");
     if (!g_real_CCCrypt) { kc_log("ccstub: no real CCCrypt"); return; }
 
+    // ★ v4：stub 直改只允许 Agent 镜像。App 二进制里 +0x4c138 槽是别的函数，
+    //   盲套会让 App 一调该函数就崩（18:56 实锤「下发启动脚本 App 服务自动关闭」）。
     uintptr_t base = 0;
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const char *nm = _dyld_get_image_name(i);
         if (strstr(nm, "TYMDESUJCX8TAgent")) { base = (uintptr_t)_dyld_get_image_header(i); break; }
     }
-    if (!base) {
-        struct mach_header_64 *h0 = (struct mach_header_64 *)_dyld_get_image_header(0);
-        if (h0 && h0->magic == 0xfeedfacf) base = (uintptr_t)h0;
-    }
-    if (!base) { kc_log("ccstub: agent image not found"); return; }
+    if (!base) { kc_log("ccstub: agent image not found (app proc -> skip stub patch)"); return; }
 
     // 解析 __stubs (addr/size) —— 与文件核对布局
     struct mach_header_64 *mh = (struct mach_header_64 *)base;
@@ -364,6 +381,7 @@ static void kc_hook_cc_stub(void) {
         if (kc_patch_text_bytes(sa, rep, 3) == 0) {
             kc_log("ccstub: HOOKED stub_off=0x%llx (got slot +0x4c138) thunk=%p",
                    (unsigned long long)o, (void *)thunk);
+            kc_patched_stub_va = sa;
             patched++;
         }
     }
