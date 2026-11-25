@@ -277,7 +277,9 @@ static int kc_patch_text_bytes(uintptr_t va, const uint32_t *words, int n) {
     return 0;
 }
 
-// stub 安装：模式校验 + got 槽值校验，任一不符即放弃（厂商换版自动回退 fishhook）
+// stub 安装 v3b：运行时全扫描（不依赖硬编码偏移，任何 agent 构建通吃）
+// 解析 Mach-O __stubs 段 → 扫 12B stub（adrp x16 / ldr x16,[x16,#k] / br x16）
+// → 解码 GOT 槽 → 槽值 == dlsym(CCCrypt) → vm_remap 页改写跳 kc_cc_hook
 static void kc_hook_cc_stub(void) {
     if (!g_real_CCCrypt)
         g_real_CCCrypt = (int (*)(int, int, int, const void *, size_t, const void *,
@@ -285,60 +287,93 @@ static void kc_hook_cc_stub(void) {
             dlsym(RTLD_DEFAULT, "CCCrypt");
     if (!g_real_CCCrypt) { kc_log("ccstub: no real CCCrypt"); return; }
 
-    // 主执行文件 = 注入目标 Agent 进程本体
-    uintptr_t base = (uintptr_t)_dyld_get_image_header(0);
-    if (!base) { kc_log("ccstub: no image header"); return; }
+    uintptr_t base = 0;
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (strstr(nm, "TYMDESUJCX8TAgent")) { base = (uintptr_t)_dyld_get_image_header(i); break; }
+    }
+    if (!base) {
+        struct mach_header_64 *h0 = (struct mach_header_64 *)_dyld_get_image_header(0);
+        if (h0 && h0->magic == 0xfeedfacf) base = (uintptr_t)h0;
+    }
+    if (!base) { kc_log("ccstub: agent image not found"); return; }
+    kc_log("ccstub: agent base %p", (void *)base);
 
-    const uintptr_t STUB_OFF = 0x3e080;   // agent V1.2.1 (md5 2d856088) 的 _CCCrypt stub
-    uintptr_t sa = base + STUB_OFF;
-    uint32_t w0 = *(volatile uint32_t *)sa;
-    uint32_t w1 = *(volatile uint32_t *)(sa + 4);
-    uint32_t w2 = *(volatile uint32_t *)(sa + 8);
-    // 模式: adrp x16 / ldr x16,[x16,#imm] / br x16
-    if ((w0 & 0x9f00001f) != 0x90000010 ||
-        (w1 & 0xffc003ff) != 0xf9400210 ||
-        w2 != 0xd61f0200) {
-        kc_log("ccstub: pattern mismatch (%08x %08x %08x) - agent build differs, bail", w0, w1, w2);
-        return;
-    }
-    // got 槽校验: 槽值必须 == &real_CCCrypt
-    int64_t immlo = (w0 >> 29) & 3;
-    int64_t immhi = (w0 >> 5) & 0x7ffff;
-    int64_t adrp_imm = ((immhi << 2) | immlo);
-    if (adrp_imm & 0x100000) adrp_imm -= 0x200000;
-    uintptr_t got_slot = ((sa + (adrp_imm << 12)) & ~(uintptr_t)0xFFF)
-                       + (uintptr_t)(((w1 >> 10) & 0xfff) * 8);
-    void *slot_val = *(void **)got_slot;
-    if (slot_val != (void *)g_real_CCCrypt) {
-        kc_log("ccstub: got slot %p != real CCCrypt %p - bail", slot_val, (void *)g_real_CCCrypt);
-        return;
-    }
-    // 组跳转: adrp x16, hook_page; add x16, x16, off; br x16
-    uintptr_t thunk = (uintptr_t)kc_cc_hook;
-    int64_t pd = (int64_t)((thunk & ~(uintptr_t)0xFFF) - (sa & ~(uintptr_t)0xFFF));
-    if (pd > (1LL << 44) || pd < -(1LL << 44)) {
-        kc_log("ccstub: thunk too far (%lld), bail", (long long)pd);
-        return;
-    }
-    int64_t page_delta = pd >> 12;
-    if (pd & 0x800) page_delta += 1;   // add 正偏调整（adrp 页对齐取整）
-    uint64_t addoff = thunk & 0xFFF;
-    if (addoff != ((thunk - ((sa & ~(uintptr_t)0xFFF) + (page_delta << 12))))) {
-        // add imm12 最大 4095；若不匹配（负偏）用 sub——直接放弃（概率极低）
-        kc_log("ccstub: addoff edge case, bail");
-        return;
-    }
-    uint32_t rep[3];
+    // 解析 Mach-O：找 __TEXT.__stubs 段 (addr/size)
+    struct mach_header_64 *mh = (struct mach_header_64 *)base;
+    if (mh->magic != 0xfeedfacf) { kc_log("ccstub: bad magic %08x", mh->magic); return; }
+    uintptr_t stubs_va = 0;
+    uint64_t stubs_sz = 0;
     {
-        uint64_t imm = (uint64_t)(page_delta & 0x1fffff);
-        uint32_t immlo = (uint32_t)((imm >> 12) & 3);
-        uint32_t immhi = (uint32_t)(imm & 0x7ffff);
-        rep[0] = 0x90000010 | (immlo << 29) | (immhi << 5);   // adrp x16
-        rep[1] = 0x91000010 | ((uint32_t)addoff << 10);       // add x16, x16, #off
-        rep[2] = 0xd61f0200;                                  // br x16
+        uint8_t *p = (uint8_t *)base + sizeof(struct mach_header_64);
+        for (uint32_t i = 0; i < mh->ncmds; i++) {
+            struct load_command *lc = (struct load_command *)p;
+            if (lc->cmd == 0x19) { // LC_SEGMENT_64
+                struct segment_command_64 *seg = (struct segment_command_64 *)p;
+                if (strcmp(seg->segname, "__TEXT") == 0) {
+                    struct section_64 *sec = (struct section_64 *)(p + sizeof(struct segment_command_64));
+                    for (uint32_t j = 0; j < seg->nsects; j++, sec++) {
+                        if (strcmp(sec->sectname, "__stubs") == 0) {
+                            stubs_va = (uintptr_t)sec->addr;
+                            stubs_sz = sec->size;
+                            break;
+                        }
+                    }
+                }
+            }
+            p += lc->cmdsize;
+        }
     }
-    if (kc_patch_text_bytes(sa, rep, 3) == 0)
-        kc_log("ccstub: HOOKED agent+0x3e080 CCCrypt stub (got slot ok, thunk %p)", (void *)thunk);
+    if (!stubs_va || !stubs_sz) { kc_log("ccstub: __stubs not found"); return; }
+    kc_log("ccstub: __stubs va=%p size=%llu", (void *)stubs_va, (unsigned long long)stubs_sz);
+
+    // 扫描 stub
+    uintptr_t stub_abs = stubs_va;  // runtime addr（__TEXT 内 vmaddr+slide 已由 header 反映；
+                                    // sec->addr 是未 slide 的 vmaddr，需加 slide）
+    // 重取 slide：sec->addr 是 file vmaddr（无 slide），base 是运行时地址，
+    // 对主执行文件 slide = base - mh->preferred base(0x100000000)
+    uintptr_t slide = base - 0x100000000ULL;
+    stub_abs = stubs_va + slide;
+
+    int patched = 0;
+    for (uint64_t o = 0; o + 12 <= stubs_sz; o += 4) {
+        uintptr_t sa = stub_abs + o;
+        uint32_t w0 = *(volatile uint32_t *)sa;
+        uint32_t w1 = *(volatile uint32_t *)(sa + 4);
+        uint32_t w2 = *(volatile uint32_t *)(sa + 8);
+        if ((w0 & 0x9f00001f) != 0x90000010) continue;          // adrp x16
+        if ((w1 & 0xffc003ff) != 0xf9400210) continue;          // ldr x16,[x16,#k]
+        if (w2 != 0xd61f0200) continue;                         // br x16
+        int64_t immlo = (w0 >> 29) & 3;
+        int64_t immhi = (w0 >> 5) & 0x7ffff;
+        int64_t ai = (immhi << 2) | immlo;
+        if (ai & 0x100000) ai -= 0x200000;
+        uintptr_t slot = ((sa & ~(uintptr_t)0xFFF) + (uintptr_t)(ai << 12))
+                       + (uintptr_t)(((w1 >> 10) & 0xfff) * 8);
+        void *sv = *(void **)slot;
+        if (sv != (void *)g_real_CCCrypt) continue;
+        // 命中！组装跳转
+        uintptr_t thunk = (uintptr_t)kc_cc_hook;
+        int64_t pd = (int64_t)((thunk & ~(uintptr_t)0xFFF) - (sa & ~(uintptr_t)0xFFF));
+        if (pd > (1LL << 44) || pd < -(1LL << 44)) { kc_log("ccstub: thunk too far"); return; }
+        int64_t page_delta = pd >> 12;   // pd 恒为 4096 倍数（两边 4K 对齐）
+        uint64_t addoff = thunk & 0xFFF;
+        uint32_t rep[3];
+        uint64_t imm = (uint64_t)(page_delta & 0x1fffff);
+        uint32_t ilo = (uint32_t)((imm >> 12) & 3);
+        uint32_t ihi = (uint32_t)(imm & 0x7ffff);
+        rep[0] = 0x90000010 | (ilo << 29) | (ihi << 5);
+        rep[1] = 0x91000010 | ((uint32_t)addoff << 10);
+        rep[2] = 0xd61f0200;
+        // 预期字校验（防重复 hook：第二字已是 add x16 形态则跳过）
+        if ((w1 & 0xff800000) == 0x91000000) continue;
+        if (kc_patch_text_bytes(sa, rep, 3) == 0) {
+            kc_log("ccstub: HOOKED stub@%p (stub_off=0x%llx slot=%p) thunk=%p",
+                   (void *)sa, (unsigned long long)o, sv, (void *)thunk);
+            patched++;
+        }
+    }
+    if (!patched) kc_log("ccstub: no CCCrypt stub matched (pattern+slot)");
 }
 
 // ── 初始化：interpose + 线程 ────────────────────────────────────────
