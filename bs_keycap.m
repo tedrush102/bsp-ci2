@@ -204,15 +204,23 @@ static void kc_init(void) {
     rebind_symbols(&rb, 1);
 
     // dyld_interpose：全进程调用点生效（补 fishhook 跨镜像盲区）
-    extern void dyld_interpose(const struct mach_header *mh,
-                               const struct rebinding rebindings[], size_t count);
-    const struct mach_header *mh = NULL;
-    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (strstr(name, "BetaScreenTYMDESUJCX8TAgent")) { mh = _dyld_get_image_header(i); break; }
+    // 链接期不可见（libdyld 私有导出）→ dlsym 运行期解析
+    static void (*kc_dyld_interpose)(const struct mach_header *mh,
+                                     const struct rebinding rebindings[], size_t count);
+    kc_dyld_interpose = (void (*)(const struct mach_header *, const struct rebinding *, size_t))
+        dlsym(RTLD_DEFAULT, "dyld_interpose");
+    if (kc_dyld_interpose) {
+        const struct mach_header *mh = NULL;
+        for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+            const char *name = _dyld_get_image_name(i);
+            if (strstr(name, "BetaScreenTYMDESUJCX8TAgent")) { mh = _dyld_get_image_header(i); break; }
+        }
+        struct rebinding rb2 = { "CCCrypt", (void *)kc_CCCrypt, NULL };
+        kc_dyld_interpose(mh, &rb2, 1);
+        kc_log("dyld_interpose armed");
+    } else {
+        kc_log("dyld_interpose unavailable (dlsym NULL) -> fishhook only");
     }
-    struct rebinding rb2 = { "CCCrypt", (void *)kc_CCCrypt, NULL };
-    dyld_interpose(mh, &rb2, 1);
 
     kc_log("interpose armed (fishhook + dyld_interpose)");
 
