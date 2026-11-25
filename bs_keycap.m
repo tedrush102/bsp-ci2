@@ -376,7 +376,7 @@ static void kc_hook_cc_stub(void) {
         uint32_t ilo = (uint32_t)((imm >> 12) & 3);
         uint32_t ihi = (uint32_t)(imm & 0x7ffff);
         rep[0] = 0x90000010 | (ilo << 29) | (ihi << 5);
-        rep[1] = 0x91000010 | ((uint32_t)addoff << 10);
+        rep[1] = 0x91000210 | ((uint32_t)addoff << 10);       // add x16, x16, #off (Rn=16<<5=0x200, v4b 修复: 原漏 Rn 变成 add x16,x0 -> 崩)
         rep[2] = 0xd61f0200;
         if (kc_patch_text_bytes(sa, rep, 3) == 0) {
             kc_log("ccstub: HOOKED stub_off=0x%llx (got slot +0x4c138) thunk=%p",
