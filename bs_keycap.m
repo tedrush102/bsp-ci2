@@ -21,7 +21,9 @@
 #import <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <sys/stat.h>
+#include <mach-o/dyld.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
