@@ -173,7 +173,7 @@ static CCCryptorStatus kc_CCCryptorCreateWithMode(CCOperation op, CCMode mode, C
     return rc;
 }
 
-static size_t kc_CCCryptorUpdate(CCCCryptorRef cryptorRef, const void *dataIn, size_t dataInLength,
+static size_t kc_CCCryptorUpdate(CCCryptorRef cryptorRef, const void *dataIn, size_t dataInLength,
                                  void *dataOut, size_t dataOutAvailable, size_t *dataOutMoved) {
     size_t rc = g_orig_CCCryptorUpdate(cryptorRef, dataIn, dataInLength, dataOut, dataOutAvailable, dataOutMoved);
     if (dataInLength > KC_THRESHOLD)
