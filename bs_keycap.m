@@ -18,6 +18,7 @@
 // 构建期无任何 bspath 逻辑依赖，独立编译。
 
 #import <CommonCrypto/CommonCrypto.h>
+#include <mach/mach.h>
 #import <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -231,6 +232,112 @@ static void *kc_watch_thread(void *arg) {
     return NULL;
 }
 
+// ── v3: agent __stubs._CCCrypt 直改（chained fixups 使 fishhook 失效）──
+// IDA 实锤：agent.stock _CCCrypt stub @ vmaddr 0x10003e080（__TEXT file off 相等）
+//   adrp x16, got_page; ldr x16, [x16, #0x138]; br x16   (12B)
+// got 槽存 &real_CCCrypt → 运行时双校验（指令模式 + 槽值==dlsym）再改写。
+static int (*g_real_CCCrypt)(int op, int alg, int options, const void *key,
+                             size_t keyLen, const void *iv, const void *dataIn,
+                             size_t dataInLength, void *dataOut,
+                             size_t dataOutAvailable, size_t *dataOutMoved);
+
+static int kc_cc_hook(int op, int alg, int options, const void *key,
+                      size_t keyLen, const void *iv, const void *dataIn,
+                      size_t dataInLength, void *dataOut,
+                      size_t dataOutAvailable, size_t *dataOutMoved) {
+    if (op == 1 && key && (keyLen == 16 || keyLen == 24 || keyLen == 32))
+        kc_capture_key_src((int)keyLen, key, dataInLength, "ccstub");
+    return g_real_CCCrypt(op, alg, options, key, keyLen, iv, dataIn, dataInLength,
+                          dataOut, dataOutAvailable, dataOutMoved);
+}
+
+// vm_remap 页改写（bs_patch_text_word v6.23d 同款：16K 对齐 / tmp RX / OVERWRITE）
+static int kc_patch_text_bytes(uintptr_t va, const uint32_t *words, int n) {
+    mach_port_t self = mach_task_self();
+    const vm_size_t PGSZ = (vm_size_t)sysconf(_SC_PAGESIZE);
+    vm_address_t page_a = (vm_address_t)(va & ~((vm_address_t)PGSZ - 1));
+    vm_address_t tmp = 0;
+    kern_return_t kr = vm_allocate(self, &tmp, PGSZ, VM_FLAGS_ANYWHERE);
+    if (kr != KERN_SUCCESS) { kc_log("ccstub: vm_allocate fail kr=%d", kr); return -1; }
+    memcpy((void *)(uintptr_t)tmp, (const void *)page_a, (size_t)PGSZ);
+    memcpy((void *)(uintptr_t)(tmp + (va - page_a)), words, (size_t)n * 4);
+    if (mprotect((void *)(uintptr_t)tmp, (size_t)PGSZ, PROT_READ | PROT_EXEC) != 0)
+        kc_log("ccstub: tmp mprotect RX fail errno=%d", errno);
+    vm_address_t dst = page_a;
+    vm_prot_t cur = 0, mx = 0;
+    kr = vm_remap(self, &dst, PGSZ, 0, VM_FLAGS_OVERWRITE,
+                  self, tmp, FALSE, &cur, &mx, VM_INHERIT_COPY);
+    vm_deallocate(self, tmp, PGSZ);
+    if (kr != KERN_SUCCESS) { kc_log("ccstub: vm_remap fail kr=%d", kr); return -1; }
+    mprotect((void *)(uintptr_t)page_a, (size_t)PGSZ, PROT_READ | PROT_EXEC);
+    sys_icache_invalidate((void *)va, (size_t)n * 4);
+    return 0;
+}
+
+// stub 安装：模式校验 + got 槽值校验，任一不符即放弃（厂商换版自动回退 fishhook）
+static void kc_hook_cc_stub(void) {
+    if (!g_real_CCCrypt)
+        g_real_CCCrypt = (int (*)(int, int, int, const void *, size_t, const void *,
+                                  const void *, size_t, void *, size_t, size_t *))
+            dlsym(RTLD_DEFAULT, "CCCrypt");
+    if (!g_real_CCCrypt) { kc_log("ccstub: no real CCCrypt"); return; }
+
+    // 主执行文件 = 注入目标 Agent 进程本体
+    uintptr_t base = (uintptr_t)_dyld_get_image_header(0);
+    if (!base) { kc_log("ccstub: no image header"); return; }
+
+    const uintptr_t STUB_OFF = 0x3e080;   // agent V1.2.1 (md5 2d856088) 的 _CCCrypt stub
+    uintptr_t sa = base + STUB_OFF;
+    uint32_t w0 = *(volatile uint32_t *)sa;
+    uint32_t w1 = *(volatile uint32_t *)(sa + 4);
+    uint32_t w2 = *(volatile uint32_t *)(sa + 8);
+    // 模式: adrp x16 / ldr x16,[x16,#imm] / br x16
+    if ((w0 & 0x9f00001f) != 0x90000010 ||
+        (w1 & 0xffc003ff) != 0xf9400210 ||
+        w2 != 0xd61f0200) {
+        kc_log("ccstub: pattern mismatch (%08x %08x %08x) - agent build differs, bail", w0, w1, w2);
+        return;
+    }
+    // got 槽校验: 槽值必须 == &real_CCCrypt
+    int64_t immlo = (w0 >> 29) & 3;
+    int64_t immhi = (w0 >> 5) & 0x7ffff;
+    int64_t adrp_imm = ((immhi << 2) | immlo);
+    if (adrp_imm & 0x100000) adrp_imm -= 0x200000;
+    uintptr_t got_slot = ((sa + (adrp_imm << 12)) & ~(uintptr_t)0xFFF)
+                       + (uintptr_t)(((w1 >> 10) & 0xfff) * 8);
+    void *slot_val = *(void **)got_slot;
+    if (slot_val != (void *)g_real_CCCrypt) {
+        kc_log("ccstub: got slot %p != real CCCrypt %p - bail", slot_val, (void *)g_real_CCCrypt);
+        return;
+    }
+    // 组跳转: adrp x16, hook_page; add x16, x16, off; br x16
+    uintptr_t thunk = (uintptr_t)kc_cc_hook;
+    int64_t pd = (int64_t)((thunk & ~(uintptr_t)0xFFF) - (sa & ~(uintptr_t)0xFFF));
+    if (pd > (1LL << 44) || pd < -(1LL << 44)) {
+        kc_log("ccstub: thunk too far (%lld), bail", (long long)pd);
+        return;
+    }
+    int64_t page_delta = pd >> 12;
+    if (pd & 0x800) page_delta += 1;   // add 正偏调整（adrp 页对齐取整）
+    uint64_t addoff = thunk & 0xFFF;
+    if (addoff != ((thunk - ((sa & ~(uintptr_t)0xFFF) + (page_delta << 12))))) {
+        // add imm12 最大 4095；若不匹配（负偏）用 sub——直接放弃（概率极低）
+        kc_log("ccstub: addoff edge case, bail");
+        return;
+    }
+    uint32_t rep[3];
+    {
+        uint64_t imm = (uint64_t)(page_delta & 0x1fffff);
+        uint32_t immlo = (uint32_t)((imm >> 12) & 3);
+        uint32_t immhi = (uint32_t)(imm & 0x7ffff);
+        rep[0] = 0x90000010 | (immlo << 29) | (immhi << 5);   // adrp x16
+        rep[1] = 0x91000010 | ((uint32_t)addoff << 10);       // add x16, x16, #off
+        rep[2] = 0xd61f0200;                                  // br x16
+    }
+    if (kc_patch_text_bytes(sa, rep, 3) == 0)
+        kc_log("ccstub: HOOKED agent+0x3e080 CCCrypt stub (got slot ok, thunk %p)", (void *)thunk);
+}
+
 // ── 初始化：interpose + 线程 ────────────────────────────────────────
 static void kc_init(void) __attribute__((constructor));
 static void kc_init(void) {
@@ -283,6 +390,8 @@ static void kc_init(void) {
     }
 
     kc_log("interpose armed (fishhook + dyld_interpose)");
+
+    kc_hook_cc_stub();
 
     pthread_t th;
     pthread_create(&th, NULL, kc_watch_thread, NULL);
