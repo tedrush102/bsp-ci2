@@ -277,9 +277,9 @@ static int kc_patch_text_bytes(uintptr_t va, const uint32_t *words, int n) {
     return 0;
 }
 
-// stub 安装 v3b：运行时全扫描（不依赖硬编码偏移，任何 agent 构建通吃）
-// 解析 Mach-O __stubs 段 → 扫 12B stub（adrp x16 / ldr x16,[x16,#k] / br x16）
-// → 解码 GOT 槽 → 槽值 == dlsym(CCCrypt) → vm_remap 页改写跳 kc_cc_hook
+// stub 安装 v3c：GOT 槽相对偏移定位（agent.stock V1.2.1 同构建实锤：
+//   __stubs va=0x10003e074 size=2868 与 8221 运行时一致；_CCCrypt stub 槽偏移 0x4c138）
+// 文件侧已验证 stub 指令模式：adrp x16(page+0x4c000) / ldr x16,[x16,#0x138] / br x16
 static void kc_hook_cc_stub(void) {
     if (!g_real_CCCrypt)
         g_real_CCCrypt = (int (*)(int, int, int, const void *, size_t, const void *,
@@ -297,26 +297,22 @@ static void kc_hook_cc_stub(void) {
         if (h0 && h0->magic == 0xfeedfacf) base = (uintptr_t)h0;
     }
     if (!base) { kc_log("ccstub: agent image not found"); return; }
-    kc_log("ccstub: agent base %p", (void *)base);
 
-    // 解析 Mach-O：找 __TEXT.__stubs 段 (addr/size)
+    // 解析 __stubs (addr/size) —— 与文件核对布局
     struct mach_header_64 *mh = (struct mach_header_64 *)base;
-    if (mh->magic != 0xfeedfacf) { kc_log("ccstub: bad magic %08x", mh->magic); return; }
-    uintptr_t stubs_va = 0;
-    uint64_t stubs_sz = 0;
+    if (mh->magic != 0xfeedfacf) { kc_log("ccstub: bad magic"); return; }
+    uint64_t stubs_va = 0, stubs_sz = 0;
     {
         uint8_t *p = (uint8_t *)base + sizeof(struct mach_header_64);
         for (uint32_t i = 0; i < mh->ncmds; i++) {
             struct load_command *lc = (struct load_command *)p;
-            if (lc->cmd == 0x19) { // LC_SEGMENT_64
+            if (lc->cmd == 0x19) {
                 struct segment_command_64 *seg = (struct segment_command_64 *)p;
                 if (strcmp(seg->segname, "__TEXT") == 0) {
                     struct section_64 *sec = (struct section_64 *)(p + sizeof(struct segment_command_64));
                     for (uint32_t j = 0; j < seg->nsects; j++, sec++) {
                         if (strcmp(sec->sectname, "__stubs") == 0) {
-                            stubs_va = (uintptr_t)sec->addr;
-                            stubs_sz = sec->size;
-                            break;
+                            stubs_va = sec->addr; stubs_sz = sec->size;
                         }
                     }
                 }
@@ -325,38 +321,38 @@ static void kc_hook_cc_stub(void) {
         }
     }
     if (!stubs_va || !stubs_sz) { kc_log("ccstub: __stubs not found"); return; }
-    kc_log("ccstub: __stubs va=%p size=%llu", (void *)stubs_va, (unsigned long long)stubs_sz);
-
-    // 扫描 stub
-    uintptr_t stub_abs = stubs_va;  // runtime addr（__TEXT 内 vmaddr+slide 已由 header 反映；
-                                    // sec->addr 是未 slide 的 vmaddr，需加 slide）
-    // 重取 slide：sec->addr 是 file vmaddr（无 slide），base 是运行时地址，
-    // 对主执行文件 slide = base - mh->preferred base(0x100000000)
+    // 布局一致性：必须与 agent.stock（__stubs va=0x10003e074 size=2868）一致
+    if (stubs_va != 0x10003e074ULL || stubs_sz != 2868) {
+        kc_log("ccstub: __stubs layout differs (va=%llx sz=%llu) - agent build changed, bail",
+               (unsigned long long)stubs_va, (unsigned long long)stubs_sz);
+        return;
+    }
     uintptr_t slide = base - 0x100000000ULL;
-    stub_abs = stubs_va + slide;
+    uintptr_t stub_abs = (uintptr_t)stubs_va + slide;
+    kc_log("ccstub: base=%p stubs_abs=%p (layout ok)", (void *)base, (void *)stub_abs);
 
+    // 目标：GOT 槽相对偏移 0x4c138 的引用 stub
     int patched = 0;
     for (uint64_t o = 0; o + 12 <= stubs_sz; o += 4) {
         uintptr_t sa = stub_abs + o;
         uint32_t w0 = *(volatile uint32_t *)sa;
         uint32_t w1 = *(volatile uint32_t *)(sa + 4);
         uint32_t w2 = *(volatile uint32_t *)(sa + 8);
-        if ((w0 & 0x9f00001f) != 0x90000010) continue;          // adrp x16
-        if ((w1 & 0xffc003ff) != 0xf9400210) continue;          // ldr x16,[x16,#k]
-        if (w2 != 0xd61f0200) continue;                         // br x16
+        if ((w0 & 0x9f00001f) != 0x90000010) continue;
+        if ((w1 & 0xffc003ff) != 0xf9400210) continue;
+        if (w2 != 0xd61f0200) continue;
         int64_t immlo = (w0 >> 29) & 3;
         int64_t immhi = (w0 >> 5) & 0x7ffff;
         int64_t ai = (immhi << 2) | immlo;
         if (ai & 0x100000) ai -= 0x200000;
-        uintptr_t slot = ((sa & ~(uintptr_t)0xFFF) + (uintptr_t)(ai << 12))
-                       + (uintptr_t)(((w1 >> 10) & 0xfff) * 8);
-        void *sv = *(void **)slot;
-        if (sv != (void *)g_real_CCCrypt) continue;
-        // 命中！组装跳转
+        uintptr_t slot_off = ((sa & ~(uintptr_t)0xFFF) + (uintptr_t)(ai << 12))
+                           + (uintptr_t)(((w1 >> 10) & 0xfff) * 8) - base;
+        if (slot_off != 0x4c138) continue;
+        // 命中（+文件 stub 模式 0x138 一致）→ 改写
         uintptr_t thunk = (uintptr_t)kc_cc_hook;
         int64_t pd = (int64_t)((thunk & ~(uintptr_t)0xFFF) - (sa & ~(uintptr_t)0xFFF));
         if (pd > (1LL << 44) || pd < -(1LL << 44)) { kc_log("ccstub: thunk too far"); return; }
-        int64_t page_delta = pd >> 12;   // pd 恒为 4096 倍数（两边 4K 对齐）
+        int64_t page_delta = pd >> 12;
         uint64_t addoff = thunk & 0xFFF;
         uint32_t rep[3];
         uint64_t imm = (uint64_t)(page_delta & 0x1fffff);
@@ -365,15 +361,13 @@ static void kc_hook_cc_stub(void) {
         rep[0] = 0x90000010 | (ilo << 29) | (ihi << 5);
         rep[1] = 0x91000010 | ((uint32_t)addoff << 10);
         rep[2] = 0xd61f0200;
-        // 预期字校验（防重复 hook：第二字已是 add x16 形态则跳过）
-        if ((w1 & 0xff800000) == 0x91000000) continue;
         if (kc_patch_text_bytes(sa, rep, 3) == 0) {
-            kc_log("ccstub: HOOKED stub@%p (stub_off=0x%llx slot=%p) thunk=%p",
-                   (void *)sa, (unsigned long long)o, sv, (void *)thunk);
+            kc_log("ccstub: HOOKED stub_off=0x%llx (got slot +0x4c138) thunk=%p",
+                   (unsigned long long)o, (void *)thunk);
             patched++;
         }
     }
-    if (!patched) kc_log("ccstub: no CCCrypt stub matched (pattern+slot)");
+    if (!patched) kc_log("ccstub: no stub with got slot +0x4c138 (pattern gone)");
 }
 
 // ── 初始化：interpose + 线程 ────────────────────────────────────────
