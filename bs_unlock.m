@@ -1095,9 +1095,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.96p"
+  #define BS_DYLIB_VER     "v6.97p"
 #else
-  #define BS_DYLIB_VER     "v6.96"
+  #define BS_DYLIB_VER     "v6.97"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -8466,21 +8466,169 @@ static int (*g_orig_getaddrinfo)(const char *, const char *,
 //（真卡机）/ blockvps=0 必须全放行，故屏蔽逻辑以 g_blk_active 为准。
 //   ★ v6.24s：变量本体已上移到 g_blk_installed 旁（bs_load_conf 要同步它）。
 
-/// 解析真身：fishhook 填过就用；否则 RTLD_NEXT 跳过本镜像取 libsystem 真身。
-/// （不能 RTLD_DEFAULT —— interpose 生效时会解析到替身自身 → 无限递归。）
+// ★★★★★ v6.97（2026-12-02，.215 roothide Bootstrap 现场根治）：真身解析三层加固。
+//   事故：本 dylib 改成 Mach-O LC_LOAD_DYLIB 直接挂进 Agent（roothide .prelib 环境）
+//   之后，进程一启动就 SIGSEGV。崩溃报告 BetaScreenTYMDESUJCX8TAgent-2026-12-02-
+//   171028.ips：bs_hook_connect 帧重复数百次（symbolLocation 1108 是那个
+//   `g_orig_connect(...)` 调用点，最内层 4 是函数入口），
+//   esr="(Data Abort) byte write Translation fault"、far=0x16f17ff30 —— 正好落在
+//   STACK GUARD（16f17c000-16f180000），寄存器 x15=___chkstk_darwin。
+//   即：无限自递归，prologue 的栈探测捅穿了守护页。
+//   根因：本镜像自身也有一条 connect 的绑定项（BS_INTERPOSE 宏里取了 &connect 的
+//   地址），dyld 的 interpose 在装载期把这条绑定直接指向 bs_hook_connect；随后
+//   fishhook 把这个槽当"原始指针"读出来存进 g_orig_connect ⇒ 真身 == 替身 ⇒
+//   自递归。ElleKit dlopen 注入路径下绑定顺序不同，两年没炸；
+//   roothide 的 LC 装载路径把这个隐患暴露了。
+//   三层修法：
+//     ① 自检：解析结果等于任一替身即判无效、立即作废槽，绝不写回；
+//     ② 显式 handle dlsym：dlopen 具体 dylib 再 dlsym —— dlsym 不走 interpose
+//        表，拿到的一定是真身（这是 __interpose 存在时取原函数的正解）；
+//     ③ connect/sendto/sendmsg 兜底裸 syscall：①② 全挂也能以正确语义返回，
+//        绝不再退化成 ENOSYS 把厂商链路整条掐死（那样 App 连厂商都连不上）。
+static int      bs_hook_connect(int, const struct sockaddr *, socklen_t);
+static int      bs_hook_connect_body(int, const struct sockaddr *, socklen_t);
+static int      bs_hook_getaddrinfo(const char *, const char *,
+                                    const struct addrinfo *, struct addrinfo **);
+static ssize_t  bs_hook_sendto(int, const void *, size_t, int,
+                               const struct sockaddr *, socklen_t);
+static ssize_t  bs_hook_sendmsg(int, const struct msghdr *, int);
+static int      bs_hook_seckeyencrypt(void *, int, const uint8_t *, size_t,
+                                      uint8_t *, size_t *);
+
+#if defined(__arm64__)
+// Darwin arm64 syscall 约定：x16 = 调用号，svc #0x80；返回时 C=1 表示失败、
+// x0 = 正数 errno。三个号取自 xnu syscalls.master（27 recvmsg / 28 sendmsg /
+// 29 recvfrom 是同一个簇；97 socket / 98 connect；133 sendto / 134 shutdown）。
+#define BS_SC_sendmsg   28
+#define BS_SC_connect   98
+#define BS_SC_sendto   133
+
+static long bs_syscall(long sc, long a0, long a1, long a2,
+                       long a3, long a4, long a5) {
+    register long x0  __asm__("x0")  = a0;
+    register long x1  __asm__("x1")  = a1;
+    register long x2  __asm__("x2")  = a2;
+    register long x3  __asm__("x3")  = a3;
+    register long x4  __asm__("x4")  = a4;
+    register long x5  __asm__("x5")  = a5;
+    register long x16 __asm__("x16") = sc;
+    register long cf  __asm__("x9")  = 0;
+    __asm__ __volatile__ (
+        "svc #0x80\n\t"
+        "cset x9, cs\n\t"
+        : "+r"(x0), "+r"(cf)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x16)
+        : "memory", "cc");
+    if (cf) { errno = (int)x0; return -1; }
+    return x0;
+}
+#endif
+
+static int bs_sys_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+#if defined(__arm64__)
+    return (int)bs_syscall(BS_SC_connect, (long)fd, (long)(uintptr_t)addr,
+                           (long)len, 0, 0, 0);
+#else
+    (void)fd; (void)addr; (void)len;
+    errno = ENOSYS; return -1;
+#endif
+}
+
+static ssize_t bs_sys_sendto(int fd, const void *buf, size_t len, int flags,
+                             const struct sockaddr *to, socklen_t tolen) {
+#if defined(__arm64__)
+    return (ssize_t)bs_syscall(BS_SC_sendto, (long)fd, (long)(uintptr_t)buf,
+                               (long)len, (long)flags, (long)(uintptr_t)to,
+                               (long)tolen);
+#else
+    (void)fd; (void)buf; (void)len; (void)flags; (void)to; (void)tolen;
+    errno = ENOSYS; return -1;
+#endif
+}
+
+static ssize_t bs_sys_sendmsg(int fd, const struct msghdr *msg, int flags) {
+#if defined(__arm64__)
+    return (ssize_t)bs_syscall(BS_SC_sendmsg, (long)fd, (long)(uintptr_t)msg,
+                               (long)flags, 0, 0, 0);
+#else
+    (void)fd; (void)msg; (void)flags;
+    errno = ENOSYS; return -1;
+#endif
+}
+
+/// 这是不是本 dylib 自己的替身 —— 解析真身时唯一可靠的自检。
+static int bs_is_own_hook(const void *p) {
+    return p == (const void *)&bs_hook_connect
+        || p == (const void *)&bs_hook_getaddrinfo
+        || p == (const void *)&bs_hook_sendto
+        || p == (const void *)&bs_hook_sendmsg
+        || p == (const void *)&bs_hook_seckeyencrypt;
+}
+
+/// ② 显式 handle dlsym：不走 interpose 表，拿到的必是真身。
+///   句柄故意不 dlclose —— 这些都是已装载的系统库，一次性解析，留着最省心。
+static void *bs_try_handle_dlsym(const char *name) {
+    static const char *paths[] = {
+        "/usr/lib/system/libsystem_kernel.dylib",
+        "/usr/lib/libsystem_kernel.dylib",
+        "/usr/lib/system/libsystem_info.dylib",
+        "/usr/lib/libsystem_info.dylib",
+        "/usr/lib/system/libsystem_c.dylib",
+        "/usr/lib/system/libSystem.B.dylib",
+        "/System/Library/Frameworks/Security.framework/Security",
+        NULL
+    };
+    int i;
+    for (i = 0; paths[i]; i++) {
+        void *h = dlopen(paths[i], RTLD_NOW | RTLD_NOLOAD);
+        if (!h) h = dlopen(paths[i], RTLD_NOW);
+        if (!h) continue;
+        void *p = dlsym(h, name);
+        if (p && !bs_is_own_hook(p)) return p;
+    }
+    return NULL;
+}
+
+/// 解析真身：① 槽里已有且不是自己 → 直接用；② 显式 handle；③ RTLD_NEXT；
+/// ④ RTLD_DEFAULT。全程自检，任何一步拿到替身自己都当失败，绝不写回槽。
 static void *bs_orig_fn(const char *name, void **slot) {
-    if (*slot) return *slot;
-    void *p = dlsym(RTLD_NEXT, name);
+    void *p = *slot;
+    if (p && !bs_is_own_hook(p)) return p;
+    if (p) *slot = NULL;                    // ★ 槽里是替身自己 ⇒ 立即作废
+
+    p = bs_try_handle_dlsym(name);
+    if (!p || bs_is_own_hook(p)) p = dlsym(RTLD_NEXT, name);
+    if (!p || bs_is_own_hook(p)) p = dlsym(RTLD_DEFAULT, name);
+    if (p && bs_is_own_hook(p)) p = NULL;
     if (p) *slot = p;
     return p;
 }
 
+/// ★ v6.97 递归熔断：万一真身再次指回本函数，只退化成裸 syscall，不会写穿栈。
+///   实测退路代价极小 —— connect/sendto/sendmsg 在 libsystem 里本来就是一跳 svc。
+static __thread int g_conn_depth = 0;
+
+static int bs_hook_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+    int r;
+    if (g_conn_depth > 0) {
+        bs_log("[blk] connect re-entered (depth=%d) -> raw syscall", g_conn_depth);
+        return bs_sys_connect(fd, addr, len);
+    }
+    g_conn_depth = 1;
+    r = bs_hook_connect_body(fd, addr, len);
+    g_conn_depth = 0;
+    return r;
+}
+
 /// connect 替身：目标 = 厂商 IP（43.154.19.236）→ EHOSTUNREACH。
 /// 其余连接（我们云端 / 中控 PC / 60.204 / relay）全部原样放行。
-static int bs_hook_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+static int bs_hook_connect_body(int fd, const struct sockaddr *addr, socklen_t len) {
     (void)len;
-    if (!bs_orig_fn("connect", (void **)&g_orig_connect))
-        { errno = ENOSYS; return -1; }
+    if (!bs_orig_fn("connect", (void **)&g_orig_connect)) {
+        // ★ v6.97：解析不出来也不许 ENOSYS —— 退裸 syscall，语义完全等价。
+        g_orig_connect = bs_sys_connect;
+        bs_log("[blk] connect orig unresolved -> raw syscall fallback");
+    }
 
     // ★★★★ v6.25i：offline=1 走一条独立的出站路径，放在所有现有分支之前。
     //   这样它不受 s2 / blockvps / 端口枚举的影响 —— 顺带堵掉两个已知隐患：
@@ -8679,18 +8827,32 @@ static int bs_hook_seckeyencrypt(void *key, int padding, const uint8_t *plain,
 static void bs_install_net_block(void) {
     if (g_blk_installed) return;
     g_vps_ip_net = inet_addr(VPS_IP_STR);
+    // ★ v6.97：replaced 一律传 NULL —— 不让 fishhook 回填"原始指针"。
+    //   原因有二：① 本镜像自己的 connect 绑定项已被 dyld 的 interpose 改写成
+    //   替身，fishhook 读回来的就是替身 → 自递归（本次崩溃的根因）；
+    //   ② 懒绑定的槽在首次调用前放的是 dyld stub binder，读回来同样不可用。
+    //   真身改由 bs_orig_fn 走显式 handle dlsym 拿，那才是不会错的路。
     struct rebinding rbs[2] = {
-        { "connect",     (void *)bs_hook_connect,     (void **)&g_orig_connect     },
-        { "getaddrinfo", (void *)bs_hook_getaddrinfo, (void **)&g_orig_getaddrinfo },
+        { "connect",     (void *)bs_hook_connect,     NULL },
+        { "getaddrinfo", (void *)bs_hook_getaddrinfo, NULL },
     };
     int rc = rebind_symbols(rbs, 2);
     g_blk_installed = 1;
+    bs_orig_fn("connect", (void **)&g_orig_connect);
+    bs_orig_fn("getaddrinfo", (void **)&g_orig_getaddrinfo);
     // ★ v6.21：interpose 在装载时已生效，此处只开闸门
     // ★ v6.24s：闸门跟随 blockvps —— 0 时 hook 仍在（s2 改道用），只是不拦域名/旧 IP
     g_blk_active = g_block_vps ? 1 : 0;
-    bs_log("[blk] net block installed rc=%d fish=%d/%d interpose=on active=%d ("
+    bs_log("[blk] net block installed rc=%d orig=%d/%d interpose=on active=%d ("
            VPS_DOMAIN " / " VPS_IP_STR ", unlock only)",
            rc, g_orig_connect ? 1 : 0, g_orig_getaddrinfo ? 1 : 0, g_blk_active);
+    bs_log("[blk] orig connect=%s getaddrinfo=%s self=%d",
+           ((void *)g_orig_connect == (void *)bs_sys_connect) ? "raw-syscall"
+                                                             : (g_orig_connect ? "dlsym" : "none"),
+           (g_orig_getaddrinfo && !bs_is_own_hook((const void *)g_orig_getaddrinfo))
+                                                             ? "dlsym" : "none",
+           (bs_is_own_hook((const void *)g_orig_connect) ||
+            bs_is_own_hook((const void *)g_orig_getaddrinfo)) ? 1 : 0);
 }
 
 // ★★★★ v6.25i：UDP 出口白名单 —— 旧实现最大的一个洞。
@@ -8712,7 +8874,7 @@ static ssize_t bs_hook_sendto(int fd, const void *buf, size_t len, int flags,
             return (ssize_t)len;
         }
     }
-    if (!bs_orig_fn("sendto", (void **)&g_orig_sendto)) { errno = ENOSYS; return -1; }
+    if (!bs_orig_fn("sendto", (void **)&g_orig_sendto)) g_orig_sendto = bs_sys_sendto;
     return g_orig_sendto(fd, buf, len, flags, to, tolen);
 }
 
@@ -8733,7 +8895,7 @@ static ssize_t bs_hook_sendmsg(int fd, const struct msghdr *msg, int flags) {
             }
         }
     }
-    if (!bs_orig_fn("sendmsg", (void **)&g_orig_sendmsg)) { errno = ENOSYS; return -1; }
+    if (!bs_orig_fn("sendmsg", (void **)&g_orig_sendmsg)) g_orig_sendmsg = bs_sys_sendmsg;
     return g_orig_sendmsg(fd, msg, flags);
 }
 
