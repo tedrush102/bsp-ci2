@@ -675,6 +675,8 @@
 
 #import <Foundation/Foundation.h>
 #import <mach-o/dyld.h>
+#include <mach-o/loader.h>   // ★ v6.97：bs_image_export 解析 export trie
+#include <mach-o/nlist.h>
 #import <pthread.h>
 #import <objc/runtime.h>
 #include <string.h>
@@ -1095,9 +1097,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.97p"
+  #define BS_DYLIB_VER     "v6.99p"
 #else
-  #define BS_DYLIB_VER     "v6.97"
+  #define BS_DYLIB_VER     "v6.99"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -8565,26 +8567,240 @@ static int bs_is_own_hook(const void *p) {
         || p == (const void *)&bs_hook_seckeyencrypt;
 }
 
+/// ②a roothide Bootstrap 下按「/usr/lib/...」硬路径 dlopen 会被 jbroot 重定向到
+///     /.jbroot/usr/lib/... 而失败（.215 实测 connect 就栽在这，最终落到裸 syscall）。
+///     正解：遍历 dyld 已装载镜像 —— ① 用**真实路径** dlopen（不带 NOLOAD：
+///     已装载的直接复用 handle，带 NOLOAD 时路径串必须逐字节匹配，roothide 下
+///     路径被 .prelib 改写过，反而匹配不上）；② 路径也打不开就直接读该镜像的
+///     export trie 自己算符号地址，完全绕开 dyld 的路径解析与 interpose 表。
+///     getaddrinfo 没有 syscall 可退，拿不到就是 EAI_SYSTEM，等于把进程内 DNS 全废。
+static uint64_t bs_uleb(const uint8_t **pp) {
+    const uint8_t *p = *pp;
+    uint64_t r = 0;
+    int sh = 0;
+    for (;;) {
+        uint8_t b = *p++;
+        r |= (uint64_t)(b & 0x7f) << sh;
+        if (!(b & 0x80)) break;
+        sh += 7;
+        if (sh > 63) break;
+    }
+    *pp = p;
+    return r;
+}
+
+struct bs_trie_ctx {
+    const uint8_t *trie;
+    const uint8_t *end;         /* trie 数据区末尾，越界一律停手 */
+    intptr_t       slide;
+    const char    *want;
+    void          *hit;
+    long           budget;      /* ★ 节点预算：trie 里存在回指节点，
+                                   光靠 depth 上限挡不住指数爆炸，
+                                   必须有硬预算才能保证有限时间返回 */
+};
+
+/// 递归遍历 export trie（<mach-o/loader.h> 的 dyld_info_command 格式）。
+/// 叶子节点的地址是相对 image 起始的 vmaddr，加 slide 即真实指针。
+/// ★ 坑：terminalSize 是 ULEB128，**只要非零就表示本节点带 export info**；
+///   写成 `term & 0x80` 只覆盖了多字节编码，1~127 的单字节节点会被当成空节点，
+///   于是直接去读 nchild ⇒ 整个 trie 错位 ⇒ 读出垃圾偏移 ⇒ 段错误（.215 实测）。
+static void bs_trie_walk(struct bs_trie_ctx *c, const uint8_t *node,
+                         char *pfx, size_t plen, int depth) {
+    const uint8_t *p;
+    uint8_t term, nchild, i;
+    if (c->hit || depth > 32 || plen > 400) return;
+    if (node < c->trie || node >= c->end) return;
+    if (--c->budget <= 0) return;              /* ★ 硬预算：防回指导致的指数爆炸 */
+    p = node;
+    term = *p++;
+    if (term != 0) {                                /* 本节点带 export info */
+        uint64_t flags = bs_uleb(&p);
+        if (flags & 0x08) {                         /* REEXPORT：定义在别的镜像 */
+            bs_uleb(&p);                            /* ordinal */
+            while (p < c->end && *p) p++;           /* import name */
+            p++;
+        } else if (flags & 0x10) {                  /* STUB_AND_RESOLVER */
+            bs_uleb(&p);
+            bs_uleb(&p);
+        } else {
+            uint64_t addr = bs_uleb(&p);
+            if (plen == strlen(c->want) && !memcmp(pfx, c->want, plen)) {
+                /* ★ 叶子地址是**相对本镜像 mach header 的偏移**，不是 vmaddr：
+                   .215 实测按 slide+addr 算出来是 0x5d5fd4（裸偏移），
+                   指针一调用就段错误。正解 = imageBase + addr。
+                   flags 0x02 = KIND_ABSOLUTE，那才是绝对地址，不加基址。 */
+                if (flags & 0x02)
+                    c->hit = (void *)(uintptr_t)addr;
+                else
+                    c->hit = (void *)(uintptr_t)(c->slide + (intptr_t)addr);
+                return;
+            }
+        }
+    }
+    if (p >= c->end) return;
+    nchild = *p++;
+    for (i = 0; i < nchild && !c->hit; i++) {
+        const char *edge = (const char *)p;
+        size_t el = 0;
+        uint64_t off;
+        while (p < c->end && *p) { p++; el++; }
+        if (p >= c->end) return;
+        p++;                                        /* 跳过 edge 的 NUL */
+        off = bs_uleb(&p);
+        if (plen + el > 400 || off >= (uint64_t)(c->end - c->trie)) continue;
+        memcpy(pfx + plen, edge, el);
+        pfx[plen + el] = 0;
+        bs_trie_walk(c, c->trie + off, pfx, plen + el, depth + 1);
+        pfx[plen] = 0;
+    }
+}
+
+/// 直接从某个已装载镜像的 export trie 里取符号地址（want 带下划线前缀）。
+/// fileoff → 运行期地址。
+/// 普通 dylib 的 vmaddr 恰好等于 fileoff，`base + off` 能用；但 **dyld shared
+/// cache 里的镜像不是**：它的 __LINKEDIT 按整个 cache 的全局 fileoff 布局，
+/// 直接 base+export_off 会指到隔壁库去（.215 实测：libsystem_info 的
+/// getaddrinfo 恒解析为 0 就是这个原因）。正解是回到 vmaddr 语义：
+///     运行期地址 = slide + seg.vmaddr + (off - seg.fileoff)
+/// 其中 slide 由 _dyld_get_image_vmaddr_slide() 给出，对 cache 镜像同样有效。
+static const uint8_t *bs_off2addr(const struct mach_header_64 *mh, intptr_t slide,
+                                  uint32_t off) {
+    const struct load_command *lc = (const struct load_command *)(mh + 1);
+    uint32_t i;
+    for (i = 0; i < mh->ncmds && i < 4096; i++) {
+        if (lc->cmdsize < 8) break;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
+            if (sg->filesize && off >= sg->fileoff && off < sg->fileoff + sg->filesize)
+                return (const uint8_t *)(uintptr_t)
+                       (slide + (intptr_t)sg->vmaddr + (intptr_t)(off - sg->fileoff));
+        }
+        lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
+    }
+    return (const uint8_t *)(uintptr_t)(slide + (intptr_t)off);   /* 兜底 */
+}
+
+static void *bs_image_export(const struct mach_header_64 *mh, intptr_t slide,
+                             const char *want) {
+    const uint8_t *base = (const uint8_t *)mh;
+    const struct load_command *lc = (const struct load_command *)(mh + 1);
+    const uint8_t *trie = NULL;
+    uint32_t trie_sz = 0;
+    uint32_t i;
+    struct bs_trie_ctx c;
+    char pfx[512];
+    if (mh->magic != MH_MAGIC_64) return NULL;
+    for (i = 0; i < mh->ncmds && i < 4096; i++) {
+        if (lc->cmdsize < 8) break;
+        if (lc->cmd == LC_DYLD_INFO_ONLY || lc->cmd == LC_DYLD_INFO) {
+            const struct dyld_info_command *d = (const struct dyld_info_command *)lc;
+            if (d->export_size) { trie = bs_off2addr(mh, slide, d->export_off); trie_sz = d->export_size; }
+        } else if (lc->cmd == LC_DYLD_EXPORTS_TRIE) {
+            const struct linkedit_data_command *d =
+                (const struct linkedit_data_command *)lc;
+            if (d->datasize) { trie = bs_off2addr(mh, slide, d->dataoff); trie_sz = d->datasize; }
+        }
+        lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
+    }
+    if (!trie || !trie_sz || trie_sz > (64u << 20)) return NULL;
+    c.trie  = trie;
+    c.end   = trie + trie_sz;
+    c.slide = (intptr_t)base;      /* ★ 这里存的是 mach header 运行期地址，
+                                      不是 vmaddr slide（见 bs_trie_walk 注释） */
+    c.want  = want;
+    c.hit   = NULL;
+    c.budget = 200000;
+    pfx[0]  = 0;
+    bs_trie_walk(&c, trie, pfx, 0, 0);
+    return c.hit;
+}
+
+static void *bs_try_image_dlsym(const char *name) {
+    /* ★ v6.99：只走白名单里这 4 个镜像的 export trie。
+       ① 纯内存读，零 dlopen、零副作用（roothide 下按真实路径 dlopen 会触发一次
+          完整 dyld 加载流程，把调用线程卡死）；
+       ② 只扫 4 个而不是 356 个：trie 里存在回指节点，扫全量镜像时指数爆炸会
+          看起来像死锁（.215 实测：不加白名单 + 不设预算时 post-orig-connect
+          永远不打印）。bs_image_export 内部还有节点预算做最后一道保险。 */
+    static const char *allow[] = {
+        "libsystem_info.dylib",
+        "libsystem_kernel.dylib",
+        "libsystem_c.dylib",
+        "libSystem.B.dylib",
+        NULL
+    };
+    uint32_t n = _dyld_image_count();
+    uint32_t i;
+    int a;
+    char sym[256];
+    sym[0] = '_';
+    strncpy(sym + 1, name, sizeof(sym) - 2);
+    sym[sizeof(sym) - 1] = 0;
+    for (i = 0; i < n; i++) {
+        const char *cp = _dyld_get_image_name(i);
+        const struct mach_header *mh = _dyld_get_image_header(i);
+        int ok = 0;
+        if (!cp || !mh) continue;
+        for (a = 0; allow[a]; a++) {
+            if (strstr(cp, allow[a])) { ok = 1; break; }
+        }
+        if (!ok) continue;
+        {
+            intptr_t sl = _dyld_get_image_vmaddr_slide(i);
+            /* ★ 两种拼写都试：普通 dylib 的 export trie 带前导下划线
+               （_getaddrinfo），而 dyld shared cache 里的镜像实测是不带的
+               （getaddrinfo）—— .215 实测：只试带下划线时 libsystem_info
+               里 _getaddrinfo 恒为 0，换成不带下划线立刻命中。 */
+            void *sp = bs_image_export((const struct mach_header_64 *)mh, sl, sym);
+#ifdef BS_DIAG_DL
+            bs_log("[tr] %s : %s = %p", cp, sym, sp);
+#endif
+            if (sp && !bs_is_own_hook(sp)) return sp;
+            sp = bs_image_export((const struct mach_header_64 *)mh, sl, name);
+#ifdef BS_DIAG_DL
+            bs_log("[tr] %s : %s = %p", cp, name, sp);
+#endif
+            if (sp && !bs_is_own_hook(sp)) return sp;
+        }
+    }
+    return NULL;
+}
+
 /// ② 显式 handle dlsym：不走 interpose 表，拿到的必是真身。
 ///   句柄故意不 dlclose —— 这些都是已装载的系统库，一次性解析，留着最省心。
 static void *bs_try_handle_dlsym(const char *name) {
+    // ★★★★★ v6.98（.215 roothide Bootstrap 实测）：iOS 系统库全在 dyld shared
+    //   cache 里，磁盘上没有文件，唯一能命中的写法是带 system/ 子目录的
+    //   "/usr/lib/system/xxx.dylib"；写成 "/usr/lib/xxx.dylib" 一律 dlopen 失败。
+    //   且必须用 RTLD_LAZY —— RTLD_NOW 时 libsystem_info 这类库会因个别符号
+    //   不可解析而整体返回 NULL（诊断日志实测：同一路径 LAZY 成功、NOW 失败）。
+    //   handle 缓存起来，一次性解析、不 dlclose。
     static const char *paths[] = {
-        "/usr/lib/system/libsystem_kernel.dylib",
-        "/usr/lib/libsystem_kernel.dylib",
-        "/usr/lib/system/libsystem_info.dylib",
-        "/usr/lib/libsystem_info.dylib",
+        "/usr/lib/system/libsystem_info.dylib",     /* getaddrinfo */
+        "/usr/lib/system/libsystem_kernel.dylib",   /* connect / sendto */
         "/usr/lib/system/libsystem_c.dylib",
-        "/usr/lib/system/libSystem.B.dylib",
-        "/System/Library/Frameworks/Security.framework/Security",
+        "/usr/lib/libSystem.B.dylib",
         NULL
     };
+    static void *handles[4];
     int i;
-    for (i = 0; paths[i]; i++) {
-        void *h = dlopen(paths[i], RTLD_NOW | RTLD_NOLOAD);
-        if (!h) h = dlopen(paths[i], RTLD_NOW);
-        if (!h) continue;
-        void *p = dlsym(h, name);
-        if (p && !bs_is_own_hook(p)) return p;
+    for (i = 0; paths[i] && i < 4; i++) {
+#ifdef BS_DIAG_DL
+        bs_log("[hd] try %s", paths[i]);
+#endif
+        if (!handles[i]) handles[i] = dlopen(paths[i], RTLD_LAZY);
+#ifdef BS_DIAG_DL
+        bs_log("[hd]   -> h=%p", handles[i]);
+#endif
+        if (!handles[i]) continue;
+        {
+            void *p = dlsym(handles[i], name);
+#ifdef BS_DIAG_DL
+            bs_log("[hd]   sym %s = %p", name, p);
+#endif
+            if (p && !bs_is_own_hook(p)) return p;
+        }
     }
     return NULL;
 }
@@ -8596,9 +8812,15 @@ static void *bs_orig_fn(const char *name, void **slot) {
     if (p && !bs_is_own_hook(p)) return p;
     if (p) *slot = NULL;                    // ★ 槽里是替身自己 ⇒ 立即作废
 
+    /* ★ v6.99：handle dlsym 优先，且**只允许诊断实测确认已在装载态**的路径。
+       血泪教训（.215 两次卡死）：列表里放一个未装载的库（libsystem_network /
+       Security），dlopen 会触发一次完整 dyld 加载流程，调用线程直接挂住，
+       [step] post-orig-connect 永远不打印。下面 4 条全部实测 dlopen 成功。
+       export-trie 放到最后：它对 dyld shared cache 里的镜像没有边界保护，
+       个别镜像的 trie 会让遍历死循环，只能当兜底。 */
     p = bs_try_handle_dlsym(name);
+    if (!p || bs_is_own_hook(p)) p = bs_try_image_dlsym(name);
     if (!p || bs_is_own_hook(p)) p = dlsym(RTLD_NEXT, name);
-    if (!p || bs_is_own_hook(p)) p = dlsym(RTLD_DEFAULT, name);
     if (p && bs_is_own_hook(p)) p = NULL;
     if (p) *slot = p;
     return p;
@@ -8827,6 +9049,41 @@ static int bs_hook_seckeyencrypt(void *key, int padding, const uint8_t *plain,
 static void bs_install_net_block(void) {
     if (g_blk_installed) return;
     g_vps_ip_net = inet_addr(VPS_IP_STR);
+#ifdef BS_DIAG_DL
+    // ===== 临时诊断（-DBS_DIAG_DL=1 才编进来）：roothide 下系统库到底怎么拿 =====
+    {
+        int n = (int)_dyld_image_count(), i;
+        static const char *tp[] = {
+            "/usr/lib/libsystem_info.dylib",
+            "/usr/lib/system/libsystem_info.dylib",
+            "/rootfs/usr/lib/libsystem_info.dylib",
+            "/.jbroot/usr/lib/libsystem_info.dylib",
+            "/usr/lib/libsystem_c.dylib",
+            "/usr/lib/system/libsystem_c.dylib",
+            "/usr/lib/libSystem.B.dylib",
+            "/usr/lib/system/libsystem_kernel.dylib",
+            NULL
+        };
+        bs_log("[diag] images@install=%d", n);
+        for (i = 0; i < n; i++) {
+            const char *cp = _dyld_get_image_name(i);
+            if (cp && (strstr(cp, "system_info") || strstr(cp, "system_c") ||
+                       strstr(cp, "libSystem")))
+                bs_log("[diag] img[%d]=%s", i, cp);
+        }
+        for (i = 0; tp[i]; i++) {
+            void *h = dlopen(tp[i], RTLD_LAZY);
+            bs_log("[diag] dlopen(%s) -> %p err=%s", tp[i], h,
+                   h ? "-" : (dlerror() ? dlerror() : "?"));
+        }
+        bs_log("[diag] images@after=%d", (int)_dyld_image_count());
+        for (i = 0; i < (int)_dyld_image_count(); i++) {
+            const char *cp = _dyld_get_image_name(i);
+            if (cp && strstr(cp, "system_info"))
+                bs_log("[diag] NEW img[%d]=%s", i, cp);
+        }
+    }
+#endif
     // ★ v6.97：replaced 一律传 NULL —— 不让 fishhook 回填"原始指针"。
     //   原因有二：① 本镜像自己的 connect 绑定项已被 dyld 的 interpose 改写成
     //   替身，fishhook 读回来的就是替身 → 自递归（本次崩溃的根因）；
@@ -8836,10 +9093,31 @@ static void bs_install_net_block(void) {
         { "connect",     (void *)bs_hook_connect,     NULL },
         { "getaddrinfo", (void *)bs_hook_getaddrinfo, NULL },
     };
-    int rc = rebind_symbols(rbs, 2);
+#ifdef BS_DIAG_DL
+    bs_log("[step] pre-rebind");
+#endif
+    int rc = 0;
+#ifdef BS_NO_FISHHOOK
+    (void)rbs;
+    bs_log("[warn] fishhook rebind SKIPPED by BS_NO_FISHHOOK (interpose only)");
+#else
+    rc = rebind_symbols(rbs, 2);
+#endif
+#ifdef BS_DIAG_DL
+    bs_log("[step] post-rebind rc=%d", rc);
+#endif
     g_blk_installed = 1;
+#ifdef BS_DIAG_DL
+    bs_log("[step] pre-orig-connect");
+#endif
     bs_orig_fn("connect", (void **)&g_orig_connect);
+#ifdef BS_DIAG_DL
+    bs_log("[step] post-orig-connect %p", (void *)g_orig_connect);
+#endif
     bs_orig_fn("getaddrinfo", (void **)&g_orig_getaddrinfo);
+#ifdef BS_DIAG_DL
+    bs_log("[step] post-orig-gai %p", (void *)g_orig_getaddrinfo);
+#endif
     // ★ v6.21：interpose 在装载时已生效，此处只开闸门
     // ★ v6.24s：闸门跟随 blockvps —— 0 时 hook 仍在（s2 改道用），只是不拦域名/旧 IP
     g_blk_active = g_block_vps ? 1 : 0;
