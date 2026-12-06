@@ -436,13 +436,15 @@ jobs:
           echo "=== probe variant carries the lock banner + own version tag ==="
           strings bs_unlock_probe.dylib | grep -q "probe-locked build, MODE_UNLOCK not compiled" \
             || (echo "MISSING v6.62 probe-lock banner" && exit 1)
-          strings bs_unlock_probe.dylib | grep -q "v6.99p" || (echo "MISSING v6.99p probe version tag" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "v6.99p1" || (echo "MISSING v6.99p1 probe version tag" && exit 1)
 
           echo "=== full build must NOT carry the lock banner (macro really gated) ==="
           if strings bs_unlock.dylib | grep -q "probe-locked build"; then
             echo "FATAL: lock banner leaked into full build (-DBS_PROBE_LOCKED applied globally)" && exit 1
           fi
-          if strings bs_unlock.dylib | grep -q "v6.96p"; then
+          # ★ v6.99p1：断言改为「正式包不能出现任何带 p 后缀的 probe 标签」，
+          #   旧断言写死 v6.96p，随版本升级早已失效（假绿）。
+          if strings bs_unlock.dylib | grep -Eq "v6\.99p[0-9]*"; then
             echo "FATAL: probe version tag leaked into full build" && exit 1
           fi
 
@@ -452,6 +454,17 @@ jobs:
             || (echo "MISSING probe early-return banner" && exit 1)
           strings bs_unlock_probe.dylib | grep -q "keyhunt" || (echo "MISSING keyhunt in probe variant" && exit 1)
           otool -l bs_unlock_probe.dylib | grep -q LC_CODE_SIGNATURE || (echo "NO LC_CODE_SIGNATURE (probe)" && exit 1)
+
+          echo "=== v6.99p1: 全字典 probe 上报（batch）必须存在 ==="
+          # 动机：只上报包头版本 key 会让 pending 里的多段包 promote 后全网 gate 死循环
+          strings bs_unlock_probe.dylib | grep -q "batch done" \
+            || (echo "MISSING v6.99p1 batch upload log" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "batch sig unchanged" \
+            || (echo "MISSING v6.99p1 batch dedupe log" && exit 1)
+          # 正式版不该出现 batch 逻辑（该逻辑只在 probe radar 路径里）
+          if strings bs_unlock.dylib | grep -q "batch sig unchanged"; then
+            echo "FATAL: v6.99p1 batch radar leaked into full build" && exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: dylibs
