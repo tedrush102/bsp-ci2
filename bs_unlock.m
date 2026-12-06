@@ -5979,20 +5979,30 @@ static void *bs_probe_thread(void *arg) {
     char last_ver[8] = {0};
     int  last_ok = 0;
     {
-        // ★ v6.99p1：格式可能是旧的「6位版本」或新的「6位版本|批次指纹」，
-        //   缓冲区必须够大（旧代码只有 16B，新格式会被截断）。
-        char vbuf[7 * (MH_SNAP_MAX + 1) + 24] = {0};
+        // ★ v6.99p1：格式可能是旧的「6位版本」或新的「6位版本|8位hex 指纹」，
+        //   两者都只认前 6 位做「已上报版本」，指纹由循环内单独读取比对。
+        char vbuf[24] = {0};
         int  fd = open(DATA_DIR "/bs_probe_last", O_RDONLY);
         if (fd >= 0) {
             ssize_t n = read(fd, vbuf, sizeof(vbuf) - 1);
             close(fd);
             if (n >= 6) {
-                vbuf[6] = 0;
-                if (strlen(vbuf) == 6) {
-                    snprintf(last_ver, sizeof(last_ver), "%s", vbuf);
+                char head[8] = {0};
+                memcpy(head, vbuf, 6);
+                // 前 6 位必须是合法 hex，否则当作没有记录（防止半截写入）
+                int okhex = 1;
+                for (int i = 0; i < 6; i++) {
+                    char c = head[i];
+                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                        okhex = 0;
+                        break;
+                    }
+                }
+                if (okhex) {
+                    snprintf(last_ver, sizeof(last_ver), "%s", head);
                     last_ok = 1;                        // 视为「已上报过」
-                    bs_log("[probe] resume: last reported ver=%s (disk) -> skip until change",
-                           last_ver);
+                    bs_log("[probe] resume: last reported ver=%s%s (disk)",
+                           last_ver, (n > 7 && vbuf[6] == '|') ? " +batch sig" : " (old fmt)");
                 }
             }
         }
@@ -6086,37 +6096,44 @@ static void *bs_probe_thread(void *arg) {
         //   probe-locked 变体里 MODE_UNLOCK 与 MODE_PROBE 同值 ⇒ 不可达性不受影响。
         {
             // 本批要上报的版本集合 = 字典全部 + 包头版本（字典可能还没含它）
+            //   ★ v6.99p1：key 不另存副本（直接用 g_mh_snap[i]+3，字典在循环内不变），
+            //     只存版本号，栈占用从 ~4.2KB 降到 ~1.3KB（probe 线程栈有限）。
             unsigned char vers[MH_SNAP_MAX + 1][3];
-            unsigned char keys[MH_SNAP_MAX + 1][32];
+            int srcidx[MH_SNAP_MAX + 1];    // -1 = 包头版本（key 用 val），否则 g_mh_snap 下标
             int nv = 0;
             int main_idx = -1;
 
             // 先放包头版本（带包那一帧），保证它排第一个
             memcpy(vers[nv], want, 3);
-            memcpy(keys[nv], val, 32);
+            srcidx[nv] = -1;
             main_idx = nv;
             nv++;
 
             for (int i = 0; i < g_mh_n && nv < (MH_SNAP_MAX + 1); i++) {
                 if (!memcmp(g_mh_snap[i], want, 3)) continue;   // 已加过
                 memcpy(vers[nv], g_mh_snap[i], 3);
-                memcpy(keys[nv], g_mh_snap[i] + 3, 32);
+                srcidx[nv] = i;
                 nv++;
             }
 
-            // 本批指纹：所有版本号拼起来（6*N 字符），用于幂等跳过
-            char sig[7 * (MH_SNAP_MAX + 1) + 8] = {0};
-            int sp = 0;
-            for (int i = 0; i < nv; i++)
-                sp += snprintf(sig + sp, sizeof(sig) - sp, "%02x%02x%02x",
-                               vers[i][0], vers[i][1], vers[i][2]);
+            // 本批指纹：FNV-1a 32 位哈希（版本号顺序敏感），存成 8 位 hex。
+            //   ★ 不用拼接字符串：64 个版本 = 384 字符，两个这样的栈缓冲太重。
+            unsigned int h = 2166136261u;
+            for (int i = 0; i < nv; i++) {
+                for (int j = 0; j < 3; j++) {
+                    h ^= (unsigned int)vers[i][j];
+                    h *= 16777619u;
+                }
+            }
+            char sig[16];
+            snprintf(sig, sizeof(sig), "%08x", h);
 
-            // 读上次上报指纹（bs_probe_last 现在存「包头版本+批次指纹」两段）
-            char prev_sig[7 * (MH_SNAP_MAX + 1) + 8] = {0};
+            // 读上次上报指纹（bs_probe_last 现在存「包头版本|批次指纹」两段）
+            char prev_sig[16] = {0};
             {
                 int fd = open(DATA_DIR "/bs_probe_last", O_RDONLY);
                 if (fd >= 0) {
-                    char buf[sizeof(prev_sig) + 16] = {0};
+                    char buf[24] = {0};
                     ssize_t n = read(fd, buf, sizeof(buf) - 1);
                     close(fd);
                     if (n > 7 && buf[6] == '|')
@@ -6124,8 +6141,8 @@ static void *bs_probe_thread(void *arg) {
                 }
             }
             if (last_ok && prev_sig[0] && !strcmp(prev_sig, sig)) {
-                bs_log("[probe] batch sig unchanged (n=%d vers) -> skip re-upload",
-                       nv);
+                bs_log("[probe] batch sig unchanged (%s, n=%d vers) -> skip re-upload",
+                       sig, nv);
                 free(so);
                 sleep(PROBE_TICK_SECS);
                 continue;
@@ -6135,6 +6152,8 @@ static void *bs_probe_thread(void *arg) {
             for (int i = 0; i < nv; i++) {
                 int is_main = (i == main_idx);
                 size_t this_solen = is_main ? solen : 0;
+                const unsigned char *this_key = (srcidx[i] < 0)
+                                                ? val : (g_mh_snap[srcidx[i]] + 3);
 
                 // 组帧：BSPR | klen=3 | ver(3) | val(32) | solen(4, BE) | so
                 size_t blen = 44 + this_solen;
@@ -6143,7 +6162,7 @@ static void *bs_probe_thread(void *arg) {
                 memcpy(frame, "BSPR", 4);
                 frame[4] = 3;
                 memcpy(frame + 5, vers[i], 3);
-                memcpy(frame + 8, keys[i], 32);
+                memcpy(frame + 8, this_key, 32);
                 frame[40] = (unsigned char)((this_solen >> 24) & 0xff);
                 frame[41] = (unsigned char)((this_solen >> 16) & 0xff);
                 frame[42] = (unsigned char)((this_solen >> 8) & 0xff);
@@ -6157,7 +6176,7 @@ static void *bs_probe_thread(void *arg) {
                 sent++;
                 if (rb && code == 200) {
                     okn++;
-                    bs_log("[probe] ★ report OK ver=%02x%02x%02x so=%luB resp=%.48s",
+                    bs_log("[probe] report OK ver=%02x%02x%02x so=%luB resp=%.48s",
                            vers[i][0], vers[i][1], vers[i][2],
                            (unsigned long)this_solen, (const char *)rb);
                 } else {
@@ -6170,7 +6189,9 @@ static void *bs_probe_thread(void *arg) {
             }
             free(so);
 
-            bs_log("[probe] ★ batch done %d/%d vers keyed (main=%s so=%luB)",
+            // ★ 注意：这条日志不带中文/多字节字符 —— CI 用 `strings | grep`
+            //   做断言，UTF-8 多字节会让 strings 截断本行，导致断言假阴性。
+            bs_log("[probe] BATCHDONE %d/%d vers keyed (main=%s so=%luB)",
                    okn, sent, verhex, (unsigned long)solen);
 
             if (okn == sent && sent > 0) {
@@ -6180,12 +6201,14 @@ static void *bs_probe_thread(void *arg) {
                 {
                     char rec[sizeof(sig) + 16];
                     int rl = snprintf(rec, sizeof(rec), "%s|%s", verhex, sig);
-                    int wfd = open(DATA_DIR "/bs_probe_last",
-                                   O_WRONLY | O_CREAT | O_TRUNC, 0644);
-                    if (wfd >= 0) {
-                        if (write(wfd, rec, rl) != rl)
-                            bs_log("[probe] warn: write bs_probe_last short");
-                        close(wfd);
+                    if (rl > 0 && rl < (int)sizeof(rec)) {
+                        int wfd = open(DATA_DIR "/bs_probe_last",
+                                       O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                        if (wfd >= 0) {
+                            if (write(wfd, rec, rl) != rl)
+                                bs_log("[probe] warn: write bs_probe_last short");
+                            close(wfd);
+                        }
                     }
                 }
             } else {

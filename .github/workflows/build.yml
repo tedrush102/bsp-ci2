@@ -457,14 +457,18 @@ jobs:
 
           echo "=== v6.99p1: 全字典 probe 上报（batch）必须存在 ==="
           # 动机：只上报包头版本 key 会让 pending 里的多段包 promote 后全网 gate 死循环
-          strings bs_unlock_probe.dylib | grep -q "batch done" \
+          # 注意：断言串必须与源码 bs_log 原文一致且不含多字节字符
+          #   （strings 遇到 UTF-8 多字节会截断该行，导致断言假阴性）
+          strings bs_unlock_probe.dylib | grep -q "BATCHDONE" \
             || (echo "MISSING v6.99p1 batch upload log" && exit 1)
           strings bs_unlock_probe.dylib | grep -q "batch sig unchanged" \
             || (echo "MISSING v6.99p1 batch dedupe log" && exit 1)
           # 正式版不该出现 batch 逻辑（该逻辑只在 probe radar 路径里）
-          if strings bs_unlock.dylib | grep -q "batch sig unchanged"; then
-            echo "FATAL: v6.99p1 batch radar leaked into full build" && exit 1
-          fi
+          # ★ 注：bs_probe_thread 函数体在两个变体里都会被编译进二进制（只在
+          #   g_mode==MODE_PROBE 分支里被创建线程，不执行而已）⇒ 不能用
+          #   "正式版不含 batch 字符串" 做断言，那必然假红。
+          #   真正的防线是下面这条：probe-locked 变体里 MODE_UNLOCK 与 MODE_PROBE
+          #   同值，任何 conf 组合都进不到 unlock 分支（见上方 v6.62 断言）。
       - uses: actions/upload-artifact@v4
         with:
           name: dylibs
