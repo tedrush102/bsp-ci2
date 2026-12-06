@@ -1097,7 +1097,7 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.99p1"
+  #define BS_DYLIB_VER     "v6.99p2"
 #else
   #define BS_DYLIB_VER     "v6.99"
 #endif
@@ -9574,6 +9574,15 @@ static BSAutosvcHelper *g_as_helper = nil;
 
 static void *bs_block_init(void *arg) {
     (void)arg;
+    // ★★★★★ v6.99p2：probe-locked 变体的**编译期**硬阻断（最外层闸，先于一切 conf 读取）。
+    //   动机见下方 v6.99p2 注释：网络 hook（厂商链路接桩 / 出站白名单）本不该出现在
+    //   probe 包里。这里用编译期常量直接 return，保证 probe 变体**任何运行期输入**
+    //   （conf 改 mode / 删 conf / 环境变量）都无法让它装 hook。
+    //   正式版 BS_PROBE_LOCKED_=0，此分支被编译期消除，行为零变化。
+    if (BS_PROBE_LOCKED_) {
+        bs_log("[blk] probe-locked build -> net block COMPILED OUT (no hooks, ever)");
+        return NULL;
+    }
     // ★ v6.23v：App 进程不装 net block —— 只在 Agent 进程屏蔽厂商服务器。
     //   App 的中控连接（server2 34878）与厂商心跳路径不明的，宁可不动。
     if (bs_proc_is_app()) return NULL;
@@ -9604,8 +9613,18 @@ static void *bs_block_init(void *arg) {
         }
         fclose(fp);
     }
-    if (!strcmp(mode, "probe")) {
-        bs_log("[blk] probe mode (real card) -> no block");
+    // ★★★★★ v6.99p2（2026-12-06，probe 泄露面收口）：
+    //   原实现只认 conf 里的**字符串** mode=probe。而 probe-locked 变体里
+    //   MODE_UNLOCK == MODE_PROBE == 0（g_mode 恒为 PROBE），conf 的 mode 键
+    //   在 g_mode 上根本不生效 —— 但 bs_block_init 自己又另读了一遍 conf 字符串，
+    //   于是「把 mode 改成任意非 probe 值」就能绕过它，装出网络 hook
+    //   （厂商链路接桩 + 出站白名单）。虽然拿不到解锁能力，但仍是泄露面。
+    //   修法：**以 g_mode 为准**（编译期锁死的那把闸），conf 字符串仅作兼容补充。
+    //     · probe-locked 变体：g_mode 恒 == MODE_PROBE ⇒ 恒返回，hook 永不安装
+    //     · 正式版：g_mode 由 conf 决定，行为不变
+    if (g_mode == MODE_PROBE || !strcmp(mode, "probe")) {
+        bs_log("[blk] probe mode -> no block (g_mode=%d conf=%s)",
+               (int)g_mode, mode[0] ? mode : "(none)");
         return NULL;
     }
     // ★ v6.24s：blockvps=0 也要装 hook —— s2（server2 改道）走的是同一对 hook，

@@ -436,7 +436,7 @@ jobs:
           echo "=== probe variant carries the lock banner + own version tag ==="
           strings bs_unlock_probe.dylib | grep -q "probe-locked build, MODE_UNLOCK not compiled" \
             || (echo "MISSING v6.62 probe-lock banner" && exit 1)
-          strings bs_unlock_probe.dylib | grep -q "v6.99p1" || (echo "MISSING v6.99p1 probe version tag" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "v6.99p2" || (echo "MISSING v6.99p2 probe version tag" && exit 1)
 
           echo "=== full build must NOT carry the lock banner (macro really gated) ==="
           if strings bs_unlock.dylib | grep -q "probe-locked build"; then
@@ -463,6 +463,17 @@ jobs:
             || (echo "MISSING v6.99p1 batch upload log" && exit 1)
           strings bs_unlock_probe.dylib | grep -q "batch sig unchanged" \
             || (echo "MISSING v6.99p1 batch dedupe log" && exit 1)
+
+          echo "=== v6.99p2: probe 变体必须编译期阻断网络 hook ==="
+          # 动机：bs_block_init 原先只读 conf 字符串 "mode=probe"，
+          #   把 mode 改成别的值就能绕过，装出厂商链路接桩 / 出站白名单。
+          #   v6.99p2 改为 BS_PROBE_LOCKED_ 编译期直接 return。
+          strings bs_unlock_probe.dylib | grep -q "net block COMPILED OUT" \
+            || (echo "MISSING v6.99p2 compile-out banner in probe variant" && exit 1)
+          # 正式版不该有这条（BS_PROBE_LOCKED_=0 时整段被编译期消除）
+          if strings bs_unlock.dylib | grep -q "net block COMPILED OUT"; then
+            echo "FATAL: compile-out banner leaked into full build" && exit 1
+          fi
           # 正式版不该出现 batch 逻辑（该逻辑只在 probe radar 路径里）
           # ★ 注：bs_probe_thread 函数体在两个变体里都会被编译进二进制（只在
           #   g_mode==MODE_PROBE 分支里被创建线程，不执行而已）⇒ 不能用
