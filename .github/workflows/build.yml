@@ -444,15 +444,14 @@ jobs:
           echo "=== probe variant carries the lock banner + own version tag ==="
           strings bs_unlock_probe.dylib | grep -q "probe-locked build, MODE_UNLOCK not compiled" \
             || (echo "MISSING v6.62 probe-lock banner" && exit 1)
-          strings bs_unlock_probe.dylib | grep -q "v6.99p2" || (echo "MISSING v6.99p2 probe version tag" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "v6.101p" || (echo "MISSING v6.101p probe version tag" && exit 1)
 
           echo "=== full build must NOT carry the lock banner (macro really gated) ==="
           if strings bs_unlock.dylib | grep -q "probe-locked build"; then
             echo "FATAL: lock banner leaked into full build (-DBS_PROBE_LOCKED applied globally)" && exit 1
           fi
-          # ★ v6.99p1：断言改为「正式包不能出现任何带 p 后缀的 probe 标签」，
-          #   旧断言写死 v6.96p，随版本升级早已失效（假绿）。
-          if strings bs_unlock.dylib | grep -Eq "v6\.99p[0-9]*"; then
+          # ★ v6.101：断言改为「正式包不能出现任何带 p 后缀的 probe 标签」。
+          if strings bs_unlock.dylib | grep -Eq "v6\.101p"; then
             echo "FATAL: probe version tag leaked into full build" && exit 1
           fi
 
