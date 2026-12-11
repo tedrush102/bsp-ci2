@@ -1097,9 +1097,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.101cp"
+  #define BS_DYLIB_VER     "v6.101dp"
 #else
-  #define BS_DYLIB_VER     "v6.101c"
+  #define BS_DYLIB_VER     "v6.101d"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -2455,9 +2455,12 @@ static void off_request_recycle(int mp) {
     snprintf(p, sizeof(p), DATA_DIR "/.bs_recycle");
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
-        char b[96];
-        int  l = snprintf(b, sizeof(b), "mp=%d ts=%ld stub=%ld ok=%ld\n",
-                          mp, (long)time(NULL), g_off_n_stub, g_off_n_ok);
+        char b[128];
+        // ★ v6.101d：带出本进程 pid —— App 侧据此精确 kill 旧 Agent，
+        //   不需要枚举进程（libproc 在 App 沙箱里不一定可用）。
+        int  l = snprintf(b, sizeof(b), "mp=%d pid=%d ts=%ld stub=%ld ok=%ld\n",
+                          mp, (int)getpid(), (long)time(NULL),
+                          g_off_n_stub, g_off_n_ok);
         if (l > 0) { ssize_t w = write(fd, b, (size_t)l); (void)w; }
         close(fd);
     } else {
@@ -9402,6 +9405,8 @@ static long            g_as_cycle_ts = 0;
 //   已存活数周（.111 实测 11-16 至今未消费）。若对它们也强制 OFF，等于每次
 //   App 进前台就把**正常运行**的服务关一次，stage2 一旦失败就是永久停机。
 static int             g_as_cycle_mode = 0;
+// ★ v6.101d：上一次 spawn 重生 Agent 的时间（60s 防抖）。
+static long            g_as_last_respawn = 0;
 // ★ v6.101b：didBecomeActive 观察者只注册一次（看门狗会反复 kickoff）。
 static int             g_as_obs_reg  = 0;
 // ★ v6.101a：本拍 marker 原文（日志用）
@@ -9442,49 +9447,26 @@ static BSAutosvcHelper *g_as_helper = nil;
                 sw = v;
             }
         }
-        // ★ v6.101c（2026-12-11 .219 实测）：stage1 把开关拨成 OFF 之后，App 会
-        //   自己重建/收起那一屏，「启动服务」标签随之消失 ⇒ hasLabel 变 NO ⇒
-        //   stage2 永远匹配不上。现场表现：只有 stage1 日志、Agent 被杀、
-        //   进程 19→18 后再也不回来，服务永久停在 OFF。
-        //   修法：cycle 进行中（g_as_cycle_ts != 0）放宽为「本屏只要有 UISwitch」。
-        //   只在 stage1 已下发 3s 后生效，成功后把 cycle_ts 归零 ⇒ 不会误拨别的开关。
-        if (!hasLabel && sw && g_as_cycle_ts != 0) {
-            long el = (long)time(NULL) - g_as_cycle_ts;
-            if (el >= 3) {
-                [(id)sw setOn:YES animated:NO];
-                [(id)sw sendActionsForControlEvents:(NSUInteger)4096];  // valueChanged
-                bs_log("[autosvc] stage2/2 lenient (label gone, waited %lds) -> ON", el);
-                g_as_cycle_ts = 0;
-                return 1;
-            }
-        }
+        // ★ v6.101d：原来这里有一段「lenient stage2」（label 消失后无差别回补 ON），
+        //   已删除 —— OFF 方案整条废弃，不再有 stage2。
         if (hasLabel && sw) {
-            if ([sw isOn] && !g_as_cycle_mode) {
-                // 版本号 marker（postinst 遗留）：开关本来就 ON，什么都不做，
-                // 只把它消费掉。绝不拨开关 —— 拨下去就是把好机器停服。
-                bs_log("[autosvc] switch already ON (marker=%s) -> consume, no cycle",
-                       g_as_mark[0] ? g_as_mark : "?");
+            // ★ v6.101d：mode=2 —— spawn 失败后的降级路径，纯点 ON，绝不 OFF。
+            if (g_as_cycle_mode == 2) {
+                [(id)sw setOn:YES animated:NO];
+                [(id)sw sendActionsForControlEvents:(NSUInteger)4096];
+                bs_log("[autosvc] plain ON sent (mode=on, no cycle)");
                 return 1;
             }
             if ([sw isOn]) {
-                // ★ v6.101：强制 OFF → (3s) → ON，否则 App 不会重新拉起 Agent
-                if (g_as_cycle_ts == 0) {
-                    [(id)sw setOn:NO animated:NO];
-                    [(id)sw sendActionsForControlEvents:(NSUInteger)4096]; // valueChanged
-                    g_as_cycle_ts = (long)time(NULL);
-                    bs_log("[autosvc] switch already ON -> force OFF (stage1/2)");
-                    return 2;                      // 进行中，下一拍再来
-                }
-                if ((long)time(NULL) - g_as_cycle_ts < 3) {
-                    bs_log("[autosvc] cycle wait (stage1 done %lds ago)",
-                           (long)time(NULL) - g_as_cycle_ts);
-                    return 2;                      // 还没到时间，继续等
-                }
-                [(id)sw setOn:YES animated:NO];
-                [(id)sw sendActionsForControlEvents:(NSUInteger)4096];     // valueChanged
-                bs_log("[autosvc] switch -> ON again (stage2/2, forced cycle done)");
-                g_as_cycle_ts = 0;
-                return 1;                          // 完成，可消费 marker
+                // ★ v6.101d：开关已 ON ⇒ 绝不拨它。
+                //   OFF→ON 方案已**整条废弃**：.219 实锤「关闭服务」会让厂商 App
+                //   自己 exit()（无崩溃报告），App 一死就没有任何东西能再点 ON
+                //   （launchctl 里只有 UIKitApplication:...，无 KeepAlive），
+                //   服务会被永久停在 OFF。Agent 重生改由 svcwd 的
+                //   kill + posix_spawn 负责。这里只把 marker 消费掉。
+                bs_log("[autosvc] switch already ON (marker=%s) -> consume, respawn is svcwd's job",
+                       g_as_mark[0] ? g_as_mark : "?");
+                return 1;
             }
             [(id)sw setOn:YES animated:NO];
             [(id)sw sendActionsForControlEvents:(NSUInteger)4096];         // valueChanged
@@ -9590,7 +9572,10 @@ static BSAutosvcHelper *g_as_helper = nil;
     }
     // ★ v6.101a：只有看门狗种的 "recycle" 才允许强制 OFF→ON。
     snprintf(g_as_mark, sizeof(g_as_mark), "%s", cur);
-    g_as_cycle_mode = (strncmp(cur, "recycle", 7) == 0);
+    // v6.101d 语义：0=普通 marker(不拨开关) / 1=recycle(强制 cycle) / 2=on(只点 ON)
+    if (strncmp(cur, "recycle", 7) == 0)      g_as_cycle_mode = 1;
+    else if (strncmp(cur, "on", 2) == 0)      g_as_cycle_mode = 2;
+    else                                      g_as_cycle_mode = 0;
     g_as_tries++;
     if (g_as_tries > 60) {
         bs_log("[autosvc] give up after %d tries (button not found; marker kept, retry next app start)",
@@ -9678,6 +9663,72 @@ static BSAutosvcHelper *g_as_helper = nil;
 
 @end
 // ══════════════════════════════════════════════════════════════════════
+// ★ v6.101d（2026-12-11 .219 实测）：App 内直接重生 Agent。
+// ----------------------------------------------------------------
+// 为什么放弃 UI 的 OFF→ON：
+//   现场实锤 —— 把「启动服务」开关拨到 OFF 会让厂商 App 自己 exit()。
+//   .219 上 stage1 之后 App 进程直接消失（只剩 Monitor），CrashReporter 里
+//   **没有**对应崩溃报告（不是崩溃，是主动退出）⇒ stage2 永远不执行，
+//   服务被永久停在 OFF，比原来的 bug 更糟。
+//   而 launchctl 里只有 UIKitApplication:...，Agent 与 App 都没有 KeepAlive：
+//   二者一旦退出，设备上没有任何东西会再把它们拉起来。
+// 所以改成 App 进程内「kill 旧 Agent + posix_spawn 新 Agent」。
+//   前提已实测（.219 手工 spawn）：Agent 二进制可直接拉起，TweakInject 按
+//   可执行文件名过滤，dylib 照常注入；App 不受 Agent 退出影响（仍存活）。
+static int bs_spawn_agent(pid_t *out) {
+    if (!out) return -1;
+    *out = -1;
+    char exe[1024];
+    uint32_t sz = sizeof(exe);
+    if (_NSGetExecutablePath(exe, &sz) != 0) {
+        bs_log("[svcwd] !! _NSGetExecutablePath failed");
+        return -1;
+    }
+    char agent[1200];
+    snprintf(agent, sizeof(agent), "%sAgent", exe);
+    if (access(agent, X_OK) != 0) {
+        bs_log("[svcwd] !! agent not executable: %s (errno=%d)", agent, errno);
+        return -1;
+    }
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    sigset_t all, none;
+    sigfillset(&all);
+    sigemptyset(&none);
+    posix_spawnattr_setsigdefault(&attr, &all);
+    posix_spawnattr_setsigmask(&attr, &none);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
+
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    {
+        char dir[1024];
+        snprintf(dir, sizeof(dir), "%s", exe);
+        char *slash = strrchr(dir, '/');
+        if (slash) {
+            *slash = 0;
+            posix_spawn_file_actions_addchdir_np(&fa, dir);   // cwd = App bundle
+        }
+    }
+    posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+
+    char *argv[2];
+    argv[0] = agent;
+    argv[1] = NULL;
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, agent, &fa, &attr, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&attr);
+    if (rc != 0) {
+        bs_log("[svcwd] !! posix_spawn agent rc=%d (%s)", rc, strerror(rc));
+        return rc;
+    }
+    *out = pid;
+    bs_log("[svcwd] agent respawned pid=%d", (int)pid);
+    return 0;
+}
+
 // ★ v6.101（2026-12-11）：App 侧 recycle 看门狗
 // ----------------------------------------------------------------
 // 写 marker 的人：Agent 进程里的 off_request_recycle() —— mach port 逼近内核
@@ -9702,26 +9753,50 @@ static void *bs_as_svcwd(void *arg) {
             struct stat st;
             int has_pend = (stat(pp, &st) == 0);
             if (stat(rp, &st) == 0) {
-                unlink(rp);                       // 先消费，避免重复触发
-                // ★ v6.101a：**无条件覆盖** marker。盘上可能还躺着 postinst 写的
-                //   版本号 marker（"v6.88" 这类，.111 实测活了 25 天）；若因它存在
-                //   就跳过 seed，as_tick 会按「普通 marker 不拨开关」处理，
-                //   回收请求被静默吞掉 —— port 照样撞顶，Agent 照样被杀。
+                // ★ v6.101d：marker 里带 Agent 自己的 pid，精确 kill，不枚举进程。
+                int apid = 0;
                 {
-                    int fd = open(pp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-                    if (fd < 0) {
-                        bs_log("[svcwd] !! seed pending failed errno=%d", errno);
-                        continue;
+                    FILE *f = fopen(rp, "r");
+                    if (f) {
+                        char b[192] = {0};
+                        if (fgets(b, sizeof(b), f)) {
+                            char *q = strstr(b, "pid=");
+                            if (q) apid = atoi(q + 4);
+                        }
+                        fclose(f);
                     }
-                    {
-                        const char *v = "recycle";
-                        ssize_t w = write(fd, v, 7);
-                        (void)w;
-                    }
-                    close(fd);
-                    has_pend = 1;
                 }
-                bs_evt("[svcwd] .bs_recycle found -> cycle service (OFF->ON) to rebuild agent");
+                unlink(rp);                       // 先消费，避免重复触发
+                long now2 = (long)time(NULL);
+                if (g_as_last_respawn && now2 - g_as_last_respawn < 60) {
+                    bs_log("[svcwd] recycle ignored (respawned %lds ago)",
+                           now2 - g_as_last_respawn);
+                } else {
+                    g_as_last_respawn = now2;
+                    bs_evt("[svcwd] .bs_recycle found (agent pid=%d) -> kill + respawn", apid);
+                    if (apid > 1) {
+                        if (kill((pid_t)apid, SIGKILL) == 0)
+                            bs_log("[svcwd] killed old agent pid=%d", apid);
+                        else
+                            bs_log("[svcwd] kill(%d) failed errno=%d", apid, errno);
+                        sleep(3);                 // 等旧进程释放 agent.sock
+                    }
+                    pid_t np = -1;
+                    if (bs_spawn_agent(&np) == 0) {
+                        has_pend = 0;             // 成功，不需要 UI 兜底
+                    } else {
+                        // 降级：只点 ON。**绝不发 OFF** —— 实测 OFF 会让 App 自己 exit()。
+                        bs_log("[svcwd] respawn failed -> fallback: plain UI ON");
+                        int fd = open(pp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                        if (fd >= 0) {
+                            const char *v = "on";
+                            ssize_t w = write(fd, v, 2);
+                            (void)w;
+                            close(fd);
+                            has_pend = 1;
+                        }
+                    }
+                }
             }
             // ★ 自愈：自己种的 recycle marker 一直没被消费（App 当时不在前台 /
             //   UI 没就绪 / 点了没生效），每 10min 重新 kickoff 一轮。
@@ -9734,7 +9809,9 @@ static void *bs_as_svcwd(void *arg) {
             int retry_ok = 0;
             if (has_pend) {
                 char mk[64];
-                if (bs_autosvc_pending(mk, sizeof(mk)) && strncmp(mk, "recycle", 7) == 0)
+                // ★ v6.101d："on" = spawn 失败后的纯点 ON 降级；"recycle" 是旧语义。
+                if (bs_autosvc_pending(mk, sizeof(mk)) &&
+                    (strncmp(mk, "on", 2) == 0 || strncmp(mk, "recycle", 7) == 0))
                     retry_ok = 1;
             }
             // ★ v6.101b（2026-12-11 .219 实测）：**不能**用 g_as_busy 当闸。
