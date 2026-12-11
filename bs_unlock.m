@@ -9701,15 +9701,6 @@ static int bs_spawn_agent(pid_t *out) {
 
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
-    {
-        char dir[1024];
-        snprintf(dir, sizeof(dir), "%s", exe);
-        char *slash = strrchr(dir, '/');
-        if (slash) {
-            *slash = 0;
-            posix_spawn_file_actions_addchdir_np(&fa, dir);   // cwd = App bundle
-        }
-    }
     posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
     posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
 
@@ -9717,7 +9708,20 @@ static int bs_spawn_agent(pid_t *out) {
     argv[0] = agent;
     argv[1] = NULL;
     pid_t pid = -1;
+    // ★ iOS 上 posix_spawn_file_actions_addchdir_np 不可用（SDK 明确标
+    //   "not available on iOS"，CI 实测编译失败）⇒ 用 spawn 前后临时 chdir
+    //   代替：窗口只有 posix_spawn 一次调用，App 自身代码基本都是绝对路径。
+    char bdir[1024] = {0}, oldcwd[1024] = {0};
+    snprintf(bdir, sizeof(bdir), "%s", exe);
+    {
+        char *slash = strrchr(bdir, '/');
+        if (slash) *slash = 0;
+    }
+    int moved = 0;
+    if (bdir[0] && getcwd(oldcwd, sizeof(oldcwd)) != NULL && chdir(bdir) == 0)
+        moved = 1;
     int rc = posix_spawn(&pid, agent, &fa, &attr, argv, environ);
+    if (moved) chdir(oldcwd);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
     if (rc != 0) {
