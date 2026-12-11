@@ -52,8 +52,15 @@ jobs:
       - name: Sanity strings
         run: |
           strings bs_unlock.dylib | grep -q "keyhunt" || (echo "MISSING keyhunt" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.99" || (echo "MISSING v6.99" && exit 1)
-          # ★ v6.97（2026-12-02）：roothide Bootstrap 注入下 connect 真身解析加固。
+          strings bs_unlock.dylib | grep -q "v6.101" || (echo "MISSING v6.101" && exit 1)
+          # ★ v6.101：mach port 阈值重生 + autosvc 强制 OFF->ON 两阶段
+          #   动机见源码 v6.101 注释：桩不应答 recv rep key -> 每次连接净残留 ~3.89 port
+          #   -> 撞 PORT_SPACE 114727 -> 内核 SIGKILL Agent（App 服务关闭不可自愈）。
+          strings bs_unlock.dylib | grep -q "port pressure" || (echo "MISSING v6.101 port pressure probe" && exit 1)
+          strings bs_unlock.dylib | grep -q ".bs_recycle" || (echo "MISSING v6.101 recycle marker" && exit 1)
+          strings bs_unlock.dylib | grep -q "recycle watchdog started" || (echo "MISSING v6.101 recycle watchdog" && exit 1)
+          strings bs_unlock.dylib | grep -q "cycle wait (stage1 done" || (echo "MISSING v6.101 autosvc two-stage cycle" && exit 1)
+          # ★ v6.97（2026-12-02）：connect 真身解析加固。
           #   崩溃报告实锤：bs_hook_connect 自递归写穿 STACK GUARD。三层修法必须都在。
           strings bs_unlock.dylib | grep -q "connect orig unresolved" || (echo "MISSING v6.97 syscall fallback path" && exit 1)
           strings bs_unlock.dylib | grep -q "connect re-entered" || (echo "MISSING v6.97 reentry fuse" && exit 1)
@@ -65,7 +72,8 @@ jobs:
           strings bs_unlock.dylib | grep -q "hard-fail CLEARED by center run evidence" || (echo "MISSING v6.66 hard-fail clear on center run" && exit 1)
           # ★ v6.67：func-nil 是本 dylib 唯一允许的自动运行路径
           strings bs_unlock.dylib | grep -q "func-nil EXEMPT: hard-fail bypassed" || (echo "MISSING v6.67 func-nil hard-fail exemption" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.99" || (echo "MISSING v6.99 tag" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.101" || (echo "MISSING v6.101 tag" && exit 1)
+          if strings bs_unlock.dylib | grep -q "v6\.99p2"; then echo "STALE: v6.99p2 banner still present" && exit 1; fi
           # ★ v6.96：中控停止同步取证（8235「停了又自己跑」根治，2026-11-24）
           strings bs_unlock.dylib | grep -q "center stop operate captured" || (echo "MISSING v6.96 center-stop sync" && exit 1)
           strings bs_unlock.dylib | grep -q "sync evidence armed" || (echo "MISSING v6.96 sync armed marker" && exit 1)

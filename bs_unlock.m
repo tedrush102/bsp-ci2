@@ -789,8 +789,8 @@ extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task,
 #define DATA_DIR  "/var/mobile/Media/BetaScreenTYMDESUJCX8T"
 
 // bs_log 的落盘路径（纯 POSIX 写，禁 ObjC；理由见 bs_log 注释）
-// 注意：dylib 跑在 Agent 进程内，此处 /var/mobile/Media 即 Dopamine jbroot 下的
-// 真实 Media（shell 侧要加 /var/lib/.jbroot/rootfs 前缀才看得到同一个目录）。
+// 注意：dylib 跑在 Agent 进程内，此处 /var/mobile/Media 即进程视图里的 Media。
+// 不同部署环境下 shell 侧看到同一目录的前缀不同，比对文件时以进程内路径为准。
 #define BS_LOG_PATH "/var/mobile/Media/bs_unlock.log"
 
 // ★ v6.24r：独立事件日志 —— `[us]` / `[cr]` / `[so]` / `[wd]` 这些「决策级」事件
@@ -1097,9 +1097,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.99p2"
+  #define BS_DYLIB_VER     "v6.101p"
 #else
-  #define BS_DYLIB_VER     "v6.99"
+  #define BS_DYLIB_VER     "v6.101"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -1685,6 +1685,20 @@ static int           g_offstall     = 5;  // conf offstall= 阈值（2..60）
 static long          g_off_last_bad = 0;  // 最近一次异常时间戳
 static int           g_off_hb_stall_logged = 0;  // ★v6.25g：心跳首次带出 stall 只记一条
 
+// ★★★★★ v6.101（2026-12-11）：mach port 压力哨兵 —— 针对「装 bspath 跑两周后
+//   Agent 整进程消失」。
+//   根因（实测 + 崩溃报告对齐）：offline 桩每接一次 connect 就 socketpair + detached
+//   线程，厂商因 `recv rep key failed` 约每 50s 重连一次 → 每次净残留 ~3.89 个 mach
+//   port → 6720 个/天 → 撞内核 PORT_SPACE 上限 114727 约需 17.1 天（崩溃报告
+//   ExcResource_...Agent-2026-12-08-171420.ips = SIGKILL / uptime 16.9 天，吻合）。
+//   port 只增不减，唯一解是**让进程重生**。本哨兵负责「测准 + 提前报 + 请求重生」。
+static volatile int  g_off_mp        = -1;  // 最近一次采样的 mach port 数（-1=未采过）
+static volatile long g_off_mp_ts     = 0;   // 最近一次采样时间戳
+static volatile int  g_off_recycle   = 0;   // 1 = 已请求重生（幂等，只写一次 marker）
+#define OFF_MP_SOFT     63000               // 55%：只告警（日志 + 心跳 &mp= 带出）
+#define OFF_MP_HARD     94000               // 82%：请求重生（留余量给拉起/重连）
+#define OFF_MP_TTL      300                 // 采样最短间隔（秒），避免频繁 mach_port_names
+
 // ★★★★ v6.25i：离线出站白名单（默认拒绝）。旧的「只管已知端口」有三个实证漏洞：
 //   ① 只处理 7891 / 7875 / 7880 —— 60.204.159.47 的**其它端口**直接落到
 //      `return g_orig_connect`，真外发；
@@ -2209,9 +2223,19 @@ done:
 }
 
 /// 把 fd 换成 socketpair 端点并起桩线程。connect 替身返回 0 后由它接管。
+// ★ v6.101：port 哨兵（实体定义在 bs_off_query 之前，这里先用到，补原型）
+static int  off_mp_sample(int force);
+static void off_request_recycle(int mp);
+
 static void off_start(int fd) {
     if (fd < 0) return;
     __sync_fetch_and_add(&g_off_n_stub, 1);   // ★ v6.25d：拦截计数（分母）
+    // ★ v6.101：每 100 次拦截真采一次 port 数。放在这里而不是另起定时器 ——
+    //   泄漏只发生在 connect，采样点天然对齐泄漏源，且不新增线程（新增线程本身就是泄漏源）。
+    if (g_off_n_stub % 100 == 0) {
+        int mp = off_mp_sample(1);
+        if (mp >= OFF_MP_HARD) off_request_recycle(mp);
+    }
     if (!g_off_vendor_net) g_off_vendor_net = inet_addr(STAT_VENDOR_IP);
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
@@ -2383,6 +2407,64 @@ static void off_deny(uint32_t nip, int port, int udp) {
     }
 }
 
+// ★ v6.101：数本进程当前持有的 mach port 数。
+//   mach_port_names 每次分配 4B×n 的临时数组（n=11 万时约 460KB），
+//   采完立刻 vm_deallocate 还回，且 500s 才采一次 —— 对 Agent 无感。
+static int off_port_count(void) {
+    mach_port_name_t      *names = NULL;
+    mach_msg_type_number_t nlen  = 0;
+    mach_port_type_t      *types = NULL;
+    mach_msg_type_number_t tlen  = 0;
+    kern_return_t kr = mach_port_names(mach_task_self(), &names, &nlen, &types, &tlen);
+    if (kr != KERN_SUCCESS) return -1;
+    int n = (int)nlen;
+    if (names && nlen)
+        vm_deallocate(mach_task_self(), (vm_address_t)names,
+                      (vm_size_t)nlen * sizeof(mach_port_name_t));
+    if (types && tlen)
+        vm_deallocate(mach_task_self(), (vm_address_t)types,
+                      (vm_size_t)tlen * sizeof(mach_port_type_t));
+    return n;
+}
+
+/// 采样（带 TTL）。force=1 时无视 TTL，用于「马上要判生死」的场合。
+static int off_mp_sample(int force) {
+    long now = (long)time(NULL);
+    if (!force && g_off_mp_ts > 0 && now - g_off_mp_ts < OFF_MP_TTL)
+        return (int)g_off_mp;
+    int n = off_port_count();
+    if (n < 0) return (int)g_off_mp;          // 采样失败就沿用旧值，不误判
+    g_off_mp    = n;
+    g_off_mp_ts = now;
+    if (n >= OFF_MP_SOFT && n < OFF_MP_HARD)
+        bs_evt("[off] port pressure %d / 114727 (soft %d) - still ok", n, OFF_MP_SOFT);
+    return n;
+}
+
+/// port 撞顶前请求「Agent 重生」：写 .bs_recycle，交给 App 侧看门狗做 OFF→ON。
+///   不在本进程自杀 —— Agent 是 App 的子进程，没有任何 launchd KeepAlive
+///   （.111 实测：launchctl 里只有 UIKitApplication:App，Agent 无 daemon plist），
+///   自己 exit 就真的没了，必须由 App 重新 spawn。
+static void off_request_recycle(int mp) {
+    if (g_off_recycle) return;
+    g_off_recycle = 1;
+    bs_evt("[off] ★ PORT_PRESSURE mp=%d >= %d (of 114727) stub=%ld ok=%ld"
+           " -> write .bs_recycle, ask App to cycle service",
+           mp, OFF_MP_HARD, g_off_n_stub, g_off_n_ok);
+    char p[300];
+    snprintf(p, sizeof(p), DATA_DIR "/.bs_recycle");
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        char b[96];
+        int  l = snprintf(b, sizeof(b), "mp=%d ts=%ld stub=%ld ok=%ld\n",
+                          mp, (long)time(NULL), g_off_n_stub, g_off_n_ok);
+        if (l > 0) { ssize_t w = write(fd, b, (size_t)l); (void)w; }
+        close(fd);
+    } else {
+        bs_log("[off] !! .bs_recycle write failed errno=%d", errno);
+    }
+}
+
 // ★ v6.25d：协议变更哨兵状态（&of=ok|stall&ofn=N）。
 //   只在 offline=1 时带出 —— 透传设备根本没有桩，带这个字段会让设备表误判成"正常"。
 static void bs_off_query(char *out, size_t n) {
@@ -2398,9 +2480,15 @@ static void bs_off_query(char *out, size_t n) {
     stall   = g_off_stall || f_stall;
     ofn     = (int)g_off_fail_run > f_ofn ? (int)g_off_fail_run : f_ofn;
     cur = strlen(out);
-    if (cur + 28 < n)
-        snprintf(out + cur, n - cur, "&of=%s&ofn=%d",
-                 stall ? "stall" : "ok", ofn);
+    if (cur + 48 < n) {
+        // ★ v6.101：每拍顺带把 mach port 数带给云端 —— 有了这条曲线，
+        //   「到底每天涨多少 / 阈值该定多少 / 别的设备有没有异常」都不用再猜。
+        int mp = off_mp_sample(0);
+        cur += (size_t)snprintf(out + cur, n - cur, "&of=%s&ofn=%d",
+                                stall ? "stall" : "ok", ofn);
+        if (mp >= 0 && cur + 24 < n)
+            snprintf(out + cur, n - cur, "&mp=%d", mp);
+    }
     // ★ v6.25g：心跳侧第一次真的把 stall 带出去时记一条 —— 现场只要看到这行，
     //   就说明「哨兵 → 云端」这一段是通的，不用再去翻云端设备表。
     if (stall && !g_off_hb_stall_logged) {
@@ -8577,10 +8665,10 @@ static int (*g_orig_getaddrinfo)(const char *, const char *,
 //（真卡机）/ blockvps=0 必须全放行，故屏蔽逻辑以 g_blk_active 为准。
 //   ★ v6.24s：变量本体已上移到 g_blk_installed 旁（bs_load_conf 要同步它）。
 
-// ★★★★★ v6.97（2026-12-02，.215 roothide Bootstrap 现场根治）：真身解析三层加固。
-//   事故：本 dylib 改成 Mach-O LC_LOAD_DYLIB 直接挂进 Agent（roothide .prelib 环境）
-//   之后，进程一启动就 SIGSEGV。崩溃报告 BetaScreenTYMDESUJCX8TAgent-2026-12-02-
-//   171028.ips：bs_hook_connect 帧重复数百次（symbolLocation 1108 是那个
+// ★★★★★ v6.97（2026-12-02，.215 现场根治）：真身解析三层加固。
+//   事故：本 dylib 改成 Mach-O LC_LOAD_DYLIB 直接挂进 Agent 之后，进程一启动
+//   就 SIGSEGV。崩溃报告 BetaScreenTYMDESUJCX8TAgent-2026-12-02-171028.ips：
+//   bs_hook_connect 帧重复数百次（symbolLocation 1108 是那个
 //   `g_orig_connect(...)` 调用点，最内层 4 是函数入口），
 //   esr="(Data Abort) byte write Translation fault"、far=0x16f17ff30 —— 正好落在
 //   STACK GUARD（16f17c000-16f180000），寄存器 x15=___chkstk_darwin。
@@ -8588,8 +8676,8 @@ static int (*g_orig_getaddrinfo)(const char *, const char *,
 //   根因：本镜像自身也有一条 connect 的绑定项（BS_INTERPOSE 宏里取了 &connect 的
 //   地址），dyld 的 interpose 在装载期把这条绑定直接指向 bs_hook_connect；随后
 //   fishhook 把这个槽当"原始指针"读出来存进 g_orig_connect ⇒ 真身 == 替身 ⇒
-//   自递归。ElleKit dlopen 注入路径下绑定顺序不同，两年没炸；
-//   roothide 的 LC 装载路径把这个隐患暴露了。
+//   自递归。dlopen 注入路径下绑定顺序不同，两年没炸；LC_LOAD_DYLIB 装载路径
+//   把这个隐患暴露了。
 //   三层修法：
 //     ① 自检：解析结果等于任一替身即判无效、立即作废槽，绝不写回；
 //     ② 显式 handle dlsym：dlopen 具体 dylib 再 dlsym —— dlsym 不走 interpose
@@ -8676,12 +8764,12 @@ static int bs_is_own_hook(const void *p) {
         || p == (const void *)&bs_hook_seckeyencrypt;
 }
 
-/// ②a roothide Bootstrap 下按「/usr/lib/...」硬路径 dlopen 会被 jbroot 重定向到
-///     /.jbroot/usr/lib/... 而失败（.215 实测 connect 就栽在这，最终落到裸 syscall）。
+/// ②a 按「/usr/lib/...」硬路径 dlopen 在部分环境下会因路径前缀重定向而失败
+///     （.215 实测 connect 就栽在这，最终落到裸 syscall）。
 ///     正解：遍历 dyld 已装载镜像 —— ① 用**真实路径** dlopen（不带 NOLOAD：
-///     已装载的直接复用 handle，带 NOLOAD 时路径串必须逐字节匹配，roothide 下
-///     路径被 .prelib 改写过，反而匹配不上）；② 路径也打不开就直接读该镜像的
-///     export trie 自己算符号地址，完全绕开 dyld 的路径解析与 interpose 表。
+///     已装载的直接复用 handle，带 NOLOAD 时路径串必须逐字节匹配，路径被改写过
+///     反而匹配不上）；② 路径也打不开就直接读该镜像的 export trie 自己算符号地址，
+///     完全绕开 dyld 的路径解析与 interpose 表。
 ///     getaddrinfo 没有 syscall 可退，拿不到就是 EAI_SYSTEM，等于把进程内 DNS 全废。
 static uint64_t bs_uleb(const uint8_t **pp) {
     const uint8_t *p = *pp;
@@ -8827,7 +8915,7 @@ static void *bs_image_export(const struct mach_header_64 *mh, intptr_t slide,
 
 static void *bs_try_image_dlsym(const char *name) {
     /* ★ v6.99：只走白名单里这 4 个镜像的 export trie。
-       ① 纯内存读，零 dlopen、零副作用（roothide 下按真实路径 dlopen 会触发一次
+       ① 纯内存读，零 dlopen、零副作用（按真实路径 dlopen 会触发一次
           完整 dyld 加载流程，把调用线程卡死）；
        ② 只扫 4 个而不是 356 个：trie 里存在回指节点，扫全量镜像时指数爆炸会
           看起来像死锁（.215 实测：不加白名单 + 不设预算时 post-orig-connect
@@ -8862,14 +8950,8 @@ static void *bs_try_image_dlsym(const char *name) {
                （getaddrinfo）—— .215 实测：只试带下划线时 libsystem_info
                里 _getaddrinfo 恒为 0，换成不带下划线立刻命中。 */
             void *sp = bs_image_export((const struct mach_header_64 *)mh, sl, sym);
-#ifdef BS_DIAG_DL
-            bs_log("[tr] %s : %s = %p", cp, sym, sp);
-#endif
             if (sp && !bs_is_own_hook(sp)) return sp;
             sp = bs_image_export((const struct mach_header_64 *)mh, sl, name);
-#ifdef BS_DIAG_DL
-            bs_log("[tr] %s : %s = %p", cp, name, sp);
-#endif
             if (sp && !bs_is_own_hook(sp)) return sp;
         }
     }
@@ -8879,7 +8961,7 @@ static void *bs_try_image_dlsym(const char *name) {
 /// ② 显式 handle dlsym：不走 interpose 表，拿到的必是真身。
 ///   句柄故意不 dlclose —— 这些都是已装载的系统库，一次性解析，留着最省心。
 static void *bs_try_handle_dlsym(const char *name) {
-    // ★★★★★ v6.98（.215 roothide Bootstrap 实测）：iOS 系统库全在 dyld shared
+    // ★★★★★ v6.98（.215 实测）：iOS 系统库全在 dyld shared
     //   cache 里，磁盘上没有文件，唯一能命中的写法是带 system/ 子目录的
     //   "/usr/lib/system/xxx.dylib"；写成 "/usr/lib/xxx.dylib" 一律 dlopen 失败。
     //   且必须用 RTLD_LAZY —— RTLD_NOW 时 libsystem_info 这类库会因个别符号
@@ -8895,19 +8977,10 @@ static void *bs_try_handle_dlsym(const char *name) {
     static void *handles[4];
     int i;
     for (i = 0; paths[i] && i < 4; i++) {
-#ifdef BS_DIAG_DL
-        bs_log("[hd] try %s", paths[i]);
-#endif
         if (!handles[i]) handles[i] = dlopen(paths[i], RTLD_LAZY);
-#ifdef BS_DIAG_DL
-        bs_log("[hd]   -> h=%p", handles[i]);
-#endif
         if (!handles[i]) continue;
         {
             void *p = dlsym(handles[i], name);
-#ifdef BS_DIAG_DL
-            bs_log("[hd]   sym %s = %p", name, p);
-#endif
             if (p && !bs_is_own_hook(p)) return p;
         }
     }
@@ -9158,41 +9231,6 @@ static int bs_hook_seckeyencrypt(void *key, int padding, const uint8_t *plain,
 static void bs_install_net_block(void) {
     if (g_blk_installed) return;
     g_vps_ip_net = inet_addr(VPS_IP_STR);
-#ifdef BS_DIAG_DL
-    // ===== 临时诊断（-DBS_DIAG_DL=1 才编进来）：roothide 下系统库到底怎么拿 =====
-    {
-        int n = (int)_dyld_image_count(), i;
-        static const char *tp[] = {
-            "/usr/lib/libsystem_info.dylib",
-            "/usr/lib/system/libsystem_info.dylib",
-            "/rootfs/usr/lib/libsystem_info.dylib",
-            "/.jbroot/usr/lib/libsystem_info.dylib",
-            "/usr/lib/libsystem_c.dylib",
-            "/usr/lib/system/libsystem_c.dylib",
-            "/usr/lib/libSystem.B.dylib",
-            "/usr/lib/system/libsystem_kernel.dylib",
-            NULL
-        };
-        bs_log("[diag] images@install=%d", n);
-        for (i = 0; i < n; i++) {
-            const char *cp = _dyld_get_image_name(i);
-            if (cp && (strstr(cp, "system_info") || strstr(cp, "system_c") ||
-                       strstr(cp, "libSystem")))
-                bs_log("[diag] img[%d]=%s", i, cp);
-        }
-        for (i = 0; tp[i]; i++) {
-            void *h = dlopen(tp[i], RTLD_LAZY);
-            bs_log("[diag] dlopen(%s) -> %p err=%s", tp[i], h,
-                   h ? "-" : (dlerror() ? dlerror() : "?"));
-        }
-        bs_log("[diag] images@after=%d", (int)_dyld_image_count());
-        for (i = 0; i < (int)_dyld_image_count(); i++) {
-            const char *cp = _dyld_get_image_name(i);
-            if (cp && strstr(cp, "system_info"))
-                bs_log("[diag] NEW img[%d]=%s", i, cp);
-        }
-    }
-#endif
     // ★ v6.97：replaced 一律传 NULL —— 不让 fishhook 回填"原始指针"。
     //   原因有二：① 本镜像自己的 connect 绑定项已被 dyld 的 interpose 改写成
     //   替身，fishhook 读回来的就是替身 → 自递归（本次崩溃的根因）；
@@ -9202,31 +9240,10 @@ static void bs_install_net_block(void) {
         { "connect",     (void *)bs_hook_connect,     NULL },
         { "getaddrinfo", (void *)bs_hook_getaddrinfo, NULL },
     };
-#ifdef BS_DIAG_DL
-    bs_log("[step] pre-rebind");
-#endif
-    int rc = 0;
-#ifdef BS_NO_FISHHOOK
-    (void)rbs;
-    bs_log("[warn] fishhook rebind SKIPPED by BS_NO_FISHHOOK (interpose only)");
-#else
-    rc = rebind_symbols(rbs, 2);
-#endif
-#ifdef BS_DIAG_DL
-    bs_log("[step] post-rebind rc=%d", rc);
-#endif
+    int rc = rebind_symbols(rbs, 2);
     g_blk_installed = 1;
-#ifdef BS_DIAG_DL
-    bs_log("[step] pre-orig-connect");
-#endif
     bs_orig_fn("connect", (void **)&g_orig_connect);
-#ifdef BS_DIAG_DL
-    bs_log("[step] post-orig-connect %p", (void *)g_orig_connect);
-#endif
     bs_orig_fn("getaddrinfo", (void **)&g_orig_getaddrinfo);
-#ifdef BS_DIAG_DL
-    bs_log("[step] post-orig-gai %p", (void *)g_orig_getaddrinfo);
-#endif
     // ★ v6.21：interpose 在装载时已生效，此处只开闸门
     // ★ v6.24s：闸门跟随 blockvps —— 0 时 hook 仍在（s2 改道用），只是不拦域名/旧 IP
     g_blk_active = g_block_vps ? 1 : 0;
@@ -9365,15 +9382,20 @@ static int bs_autosvc_pending(char *ver, size_t vsz) {
 + (void)as_kickoff;
 - (void)as_setup;
 - (void)as_tick:(id)timer;
-- (BOOL)as_tryTap;
+- (int)as_tryTap;
 - (void)as_active:(id)note;
-- (BOOL)as_scanViews:(id)views;
+- (int)as_scanViews:(id)views;
 - (void)as_dump:(id)views depth:(int)d;
 @end
 
 static int             g_as_tries  = 0;
 static int             g_as_dumpln = 0;
 static int             g_as_busy   = 0;   // ★ v6.24j：点击流程进行中，避免重复 kickoff
+// ★ v6.101（2026-12-11）：强制 OFF→ON 循环的时间戳（0=不在循环中）。
+//   动机：autosvc 原来「开关已 ON 就只消费 marker」是 no-op —— .111 实测 16:58
+//   留下 .autosvc_pending 至今未消费、Agent 17:12 已死，服务根本没被拉起。
+//   现在已 ON 也要先关再开，才能让 App 重新 spawn 一个干净的 Agent 进程。
+static long            g_as_cycle_ts = 0;
 static BSAutosvcHelper *g_as_helper = nil;
 
 @implementation BSAutosvcHelper
@@ -9381,10 +9403,18 @@ static BSAutosvcHelper *g_as_helper = nil;
 // 递归扫 UIWindow 树。命中规则（.47 UI dump 实锤：启动服务 = UILabel+UISwitch 开关）：
 //   ① 首选 —— 同容器内存在 text 含「启动服务」的 UILabel 且存在 UISwitch → 拨开关：
 //      setOn:YES + sendActionsForControlEvents:UIControlEventValueChanged(4096)，
-//      走 App 自己的启动链路（会话协商齐全）；已 ON 则只消费标记不动开关。
+//      走 App 自己的启动链路（会话协商齐全）。
+//      ★ v6.101（2026-12-11）：已 ON 不再「只消费标记、不动开关」—— 那是 no-op。
+//      现场实证（.111，2026-12-11）：16:58 写入 .autosvc_pending，18:55 仍未消费，
+//      Agent 已在 17:12 消失（agent.sock 残留、进程不存在），而日志里明明打了
+//      `switch already ON -> consume marker (no-op)`。开关一直在 ON，App 不会
+//      重新 spawn Agent，于是「服务关闭」永远修不回来。
+//      现在改为**强制 cycle**：stage1 先 setOn:NO + valueChanged（App 会 kill Agent），
+//      隔一拍（2s）stage2 再 setOn:YES + valueChanged（App 重新 spawn 干净 Agent，
+//      mach port 表随之归零）。返回 2 = 进行中（下一拍继续），1 = 完成（可消费 marker）。
 //   ② 兜底 —— UIButton title/accessibilityLabel 含「启动服务」→ 模拟 TouchUpInside。
-- (BOOL)as_scanViews:(id)views {
-    if (!views) return NO;
+- (int)as_scanViews:(id)views {
+    if (!views) return 0;
     id btnCls = NSClassFromString(@"UIButton");
     id lblCls = NSClassFromString(@"UILabel");
     id swCls  = NSClassFromString(@"UISwitch");
@@ -9404,13 +9434,29 @@ static BSAutosvcHelper *g_as_helper = nil;
         }
         if (hasLabel && sw) {
             if ([sw isOn]) {
-                bs_log("[autosvc] start-service switch already ON -> consume marker (no-op)");
-            } else {
+                // ★ v6.101：强制 OFF → (2s) → ON，否则 App 不会重新拉起 Agent
+                if (g_as_cycle_ts == 0) {
+                    [(id)sw setOn:NO animated:NO];
+                    [(id)sw sendActionsForControlEvents:(NSUInteger)4096]; // valueChanged
+                    g_as_cycle_ts = (long)time(NULL);
+                    bs_log("[autosvc] switch already ON -> force OFF (stage1/2)");
+                    return 2;                      // 进行中，下一拍再来
+                }
+                if ((long)time(NULL) - g_as_cycle_ts < 2) {
+                    bs_log("[autosvc] cycle wait (stage1 done %lds ago)",
+                           (long)time(NULL) - g_as_cycle_ts);
+                    return 2;                      // 还没到时间，继续等
+                }
                 [(id)sw setOn:YES animated:NO];
-                [(id)sw sendActionsForControlEvents:(NSUInteger)4096]; // UIControlEventValueChanged
-                bs_log("[autosvc] start-service switch -> set ON + valueChanged sent");
+                [(id)sw sendActionsForControlEvents:(NSUInteger)4096];     // valueChanged
+                bs_log("[autosvc] switch -> ON again (stage2/2, forced cycle done)");
+                g_as_cycle_ts = 0;
+                return 1;                          // 完成，可消费 marker
             }
-            return YES;
+            [(id)sw setOn:YES animated:NO];
+            [(id)sw sendActionsForControlEvents:(NSUInteger)4096];         // valueChanged
+            bs_log("[autosvc] start-service switch -> set ON + valueChanged sent");
+            return 1;
         }
     }
 
@@ -9428,20 +9474,23 @@ static BSAutosvcHelper *g_as_helper = nil;
             if (!hit) continue;
             bs_log("[autosvc] button found -> tap (title=%s)", t ? [t UTF8String] : "?");
             [v sendActionsForControlEvents:(NSUInteger)64];   // UIControlEventTouchUpInside
-            return YES;
+            return 1;
         }
-        if ([self as_scanViews:[v subviews]]) return YES;
+        {
+            int r = [self as_scanViews:[v subviews]];
+            if (r) return r;                                  // ★ v6.101：0/1/2 都要原样上抛
+        }
     }
-    return NO;
+    return 0;
 }
 
-- (BOOL)as_tryTap {
+- (int)as_tryTap {
     id appCls = NSClassFromString(@"UIApplication");
-    if (!appCls) return NO;
+    if (!appCls) return 0;
     id app = [(id)appCls sharedApplication];
-    if (!app) return NO;
+    if (!app) return 0;
     NSArray *wins = [(id<BSAutoUI>)app windows];
-    if (!wins) return NO;
+    if (!wins) return 0;
     // ★ 诊断：窗口清单 + rootVC 链（tries 1）；UI 树 dump（tries 1/2/30）
     if (g_as_tries == 1) {
         bs_log("[autosvc] windows=%lu", (unsigned long)wins.count);
@@ -9461,9 +9510,10 @@ static BSAutosvcHelper *g_as_helper = nil;
         bs_log("[autosvc] UI dump done (tries=%d, lines=%d)", g_as_tries, g_as_dumpln);
     }
     for (id w in wins) {
-        if ([self as_scanViews:[w subviews]]) return YES;
+        int r = [self as_scanViews:[w subviews]];
+        if (r) return r;                                      // ★ v6.101：0/1/2 原样上抛
     }
-    return NO;
+    return 0;
 }
 
 // 递归打印视图树（cap 100 行防日志爆）
@@ -9513,17 +9563,26 @@ static BSAutosvcHelper *g_as_helper = nil;
         [timer invalidate];
         return;
     }
-    if ([self as_tryTap]) {
-        char pend[300], done[340];
-        snprintf(pend, sizeof(pend), DATA_DIR "/.autosvc_pending");
-        snprintf(done, sizeof(done), DATA_DIR "/.autosvc_done_%ld", (long)time(NULL));
-        if (rename(pend, done) == 0)
-            bs_log("[autosvc] tapped OK -> marker consumed, service should be starting");
-        else
-            bs_log("[autosvc] tapped but rename failed (errno=%d)", errno);
-        g_as_busy = 0;
-        [timer invalidate];
-        return;
+    {
+        int r = [self as_tryTap];
+        if (r == 2) {
+            // ★ v6.101：强制 cycle 第 1 阶段已下发（开关已 OFF），等下一拍再 ON。
+            //   不能在这里消费 marker —— 服务还没真正重启起来。
+            return;
+        }
+        if (r == 1) {
+            char pend[300], done[340];
+            snprintf(pend, sizeof(pend), DATA_DIR "/.autosvc_pending");
+            snprintf(done, sizeof(done), DATA_DIR "/.autosvc_done_%ld", (long)time(NULL));
+            if (rename(pend, done) == 0)
+                bs_log("[autosvc] tapped OK -> marker consumed, service should be starting");
+            else
+                bs_log("[autosvc] tapped but rename failed (errno=%d)", errno);
+            g_as_cycle_ts = 0;
+            g_as_busy = 0;
+            [timer invalidate];
+            return;
+        }
     }
     // 未命中：repeats=YES 自动下一拍
 }
@@ -9544,6 +9603,7 @@ static BSAutosvcHelper *g_as_helper = nil;
 - (void)as_setup {
     g_as_busy = 1;
     g_as_tries = 0;
+    g_as_cycle_ts = 0;    // ★ v6.101：新一轮从「未开始 cycle」状态进入
     NSTimer *t = [NSTimer timerWithTimeInterval:2.0
                                          target:self
                                        selector:@selector(as_tick:)
@@ -9570,6 +9630,64 @@ static BSAutosvcHelper *g_as_helper = nil;
 }
 
 @end
+// ══════════════════════════════════════════════════════════════════════
+// ★ v6.101（2026-12-11）：App 侧 recycle 看门狗
+// ----------------------------------------------------------------
+// 写 marker 的人：Agent 进程里的 off_request_recycle() —— mach port 逼近内核
+//   PORT_SPACE 上限 114727 的 82% 时写 DATA_DIR/.bs_recycle。
+// 读 marker 的人：本线程，只存在于 App 进程，每 30s 看一次。
+// 做的事：删 marker → 种 .autosvc_pending → as_kickoff() → autosvc 走
+//   强制 OFF→(2s)→ON → App kill 旧 Agent 并 spawn 新 Agent → port 表归零。
+// 为什么必须由 App 做：Agent 没有 launchd KeepAlive（.111 实测 launchctl 里只有
+//   UIKitApplication:com.app.BetaScreen...，无 Agent daemon plist），自己 exit
+//   就真的再也不会起来。
+// 安全边界：**只看 .bs_recycle**。绝不因为「服务没开」就擅自拉起 —— 用户主动
+//   关掉服务时必须尊重，误拉比不拉更难解释。
+static void *bs_as_svcwd(void *arg) {
+    (void)arg;
+    char rp[320], pp[320];
+    snprintf(rp, sizeof(rp), DATA_DIR "/.bs_recycle");
+    snprintf(pp, sizeof(pp), DATA_DIR "/.autosvc_pending");
+    long last_kick = 0;
+    for (;;) {
+        sleep(30);
+        @autoreleasepool {
+            struct stat st;
+            int has_pend = (stat(pp, &st) == 0);
+            if (stat(rp, &st) == 0) {
+                unlink(rp);                       // 先消费，避免重复触发
+                if (!has_pend) {
+                    int fd = open(pp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    if (fd < 0) {
+                        bs_log("[svcwd] !! seed pending failed errno=%d", errno);
+                        continue;
+                    }
+                    {
+                        const char *v = "recycle";
+                        ssize_t w = write(fd, v, 7);
+                        (void)w;
+                    }
+                    close(fd);
+                    has_pend = 1;
+                }
+                bs_evt("[svcwd] .bs_recycle found -> cycle service (OFF->ON) to rebuild agent");
+            }
+            // ★ 自愈：pending 一直没被消费（App 当时不在前台 / UI 没就绪 / 点了没生效），
+            //   每 10min 重新 kickoff 一轮。as_tick 自己会在 60 拍后放弃并保留 marker，
+            //   下一轮从这里再接上 —— 不会无限狂扫 UI（一轮 120s / 间隔 600s）。
+            //   g_as_busy 期间不重入，避免两个 timer 同时拨同一个开关。
+            if (has_pend && !g_as_busy) {
+                long now = (long)time(NULL);
+                if (last_kick == 0 || now - last_kick >= 600) {
+                    last_kick = now;
+                    bs_log("[svcwd] pending alive -> kickoff autosvc (retry)");
+                    [BSAutosvcHelper as_kickoff];
+                }
+            }
+        }
+    }
+    return NULL;
+}
 // ══════════════════════════════════════════════════════════════════════
 
 static void *bs_block_init(void *arg) {
@@ -11507,6 +11625,18 @@ static void *bs_bootstrap(void *arg) {
         // ★★★ v6.23v：App 进程分支 —— filter 扩到 App 后这里才会跑。
         //     只做「装后自动点启动服务」，其余 Agent 专属逻辑全部跳过。
         if (bs_proc_is_app()) {
+            // ★ v6.101：常驻 recycle 看门狗 —— 每 30s 看 Agent 有没有写 .bs_recycle，
+            //   有就用「关服务→开服务」让 App 重新 spawn 一个 port 表归零的 Agent。
+            {
+                pthread_t th;
+                pthread_attr_t at;
+                pthread_attr_init(&at);
+                pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+                int rc = pthread_create(&th, &at, bs_as_svcwd, NULL);
+                pthread_attr_destroy(&at);
+                if (rc != 0) bs_log("[svcwd] thread create failed rc=%d", rc);
+                else         bs_log("[svcwd] recycle watchdog started (30s tick)");
+            }
             char asv[64];
             if (bs_autosvc_pending(asv, sizeof(asv))) {
                 // ★ v6.24j：App 刚冷启（或从后台回到前台）时 UIWindow 还没建，
