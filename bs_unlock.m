@@ -1097,9 +1097,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.101bp"
+  #define BS_DYLIB_VER     "v6.101cp"
 #else
-  #define BS_DYLIB_VER     "v6.101b"
+  #define BS_DYLIB_VER     "v6.101c"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -9442,6 +9442,22 @@ static BSAutosvcHelper *g_as_helper = nil;
                 sw = v;
             }
         }
+        // ★ v6.101c（2026-12-11 .219 实测）：stage1 把开关拨成 OFF 之后，App 会
+        //   自己重建/收起那一屏，「启动服务」标签随之消失 ⇒ hasLabel 变 NO ⇒
+        //   stage2 永远匹配不上。现场表现：只有 stage1 日志、Agent 被杀、
+        //   进程 19→18 后再也不回来，服务永久停在 OFF。
+        //   修法：cycle 进行中（g_as_cycle_ts != 0）放宽为「本屏只要有 UISwitch」。
+        //   只在 stage1 已下发 3s 后生效，成功后把 cycle_ts 归零 ⇒ 不会误拨别的开关。
+        if (!hasLabel && sw && g_as_cycle_ts != 0) {
+            long el = (long)time(NULL) - g_as_cycle_ts;
+            if (el >= 3) {
+                [(id)sw setOn:YES animated:NO];
+                [(id)sw sendActionsForControlEvents:(NSUInteger)4096];  // valueChanged
+                bs_log("[autosvc] stage2/2 lenient (label gone, waited %lds) -> ON", el);
+                g_as_cycle_ts = 0;
+                return 1;
+            }
+        }
         if (hasLabel && sw) {
             if ([sw isOn] && !g_as_cycle_mode) {
                 // 版本号 marker（postinst 遗留）：开关本来就 ON，什么都不做，
@@ -9451,7 +9467,7 @@ static BSAutosvcHelper *g_as_helper = nil;
                 return 1;
             }
             if ([sw isOn]) {
-                // ★ v6.101：强制 OFF → (2s) → ON，否则 App 不会重新拉起 Agent
+                // ★ v6.101：强制 OFF → (3s) → ON，否则 App 不会重新拉起 Agent
                 if (g_as_cycle_ts == 0) {
                     [(id)sw setOn:NO animated:NO];
                     [(id)sw sendActionsForControlEvents:(NSUInteger)4096]; // valueChanged
@@ -9459,7 +9475,7 @@ static BSAutosvcHelper *g_as_helper = nil;
                     bs_log("[autosvc] switch already ON -> force OFF (stage1/2)");
                     return 2;                      // 进行中，下一拍再来
                 }
-                if ((long)time(NULL) - g_as_cycle_ts < 2) {
+                if ((long)time(NULL) - g_as_cycle_ts < 3) {
                     bs_log("[autosvc] cycle wait (stage1 done %lds ago)",
                            (long)time(NULL) - g_as_cycle_ts);
                     return 2;                      // 还没到时间，继续等
@@ -9605,6 +9621,9 @@ static BSAutosvcHelper *g_as_helper = nil;
         }
     }
     // 未命中：repeats=YES 自动下一拍
+    // ★ v6.101c：每 5 拍留一条心跳，现场能区分「timer 没跑」与「扫不到控件」。
+    if ((g_as_tries % 5) == 0)
+        bs_log("[autosvc] tick %d miss (cycle_ts=%ld)", g_as_tries, g_as_cycle_ts);
 }
 
 // ★ v6.24j：App 每次「进入前台」都重新尝试 —— 装包后 App 若已在后台，
