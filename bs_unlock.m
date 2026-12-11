@@ -1097,9 +1097,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.101p"
+  #define BS_DYLIB_VER     "v6.101bp"
 #else
-  #define BS_DYLIB_VER     "v6.101"
+  #define BS_DYLIB_VER     "v6.101b"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -9402,7 +9402,10 @@ static long            g_as_cycle_ts = 0;
 //   已存活数周（.111 实测 11-16 至今未消费）。若对它们也强制 OFF，等于每次
 //   App 进前台就把**正常运行**的服务关一次，stage2 一旦失败就是永久停机。
 static int             g_as_cycle_mode = 0;
-static char            g_as_mark[64] = {0};   // 本拍 marker 内容（仅供日志判读）
+// ★ v6.101b：didBecomeActive 观察者只注册一次（看门狗会反复 kickoff）。
+static int             g_as_obs_reg  = 0;
+// ★ v6.101a：本拍 marker 原文（日志用）
+static char            g_as_mark[64] = {0};
 static BSAutosvcHelper *g_as_helper = nil;
 
 @implementation BSAutosvcHelper
@@ -9621,6 +9624,8 @@ static BSAutosvcHelper *g_as_helper = nil;
     g_as_busy = 1;
     g_as_tries = 0;
     g_as_cycle_ts = 0;    // ★ v6.101：新一轮从「未开始 cycle」状态进入
+    bs_log("[autosvc] setup armed (2s repeat, marker=%s)",
+           g_as_mark[0] ? g_as_mark : "?");
     NSTimer *t = [NSTimer timerWithTimeInterval:2.0
                                          target:self
                                        selector:@selector(as_tick:)
@@ -9634,15 +9639,21 @@ static BSAutosvcHelper *g_as_helper = nil;
     g_as_helper = h;   // 常驻引用（timer 也 retain target）
     // ★ v6.24j：激活通知在后台线程注册（不碰 dyld/ObjC 冷启动期），
     //   收到后 onMainThread 起定时器 —— 覆盖「装包时 App 已在后台」的场景。
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-        @autoreleasepool {
-            [[NSNotificationCenter defaultCenter]
-                addObserver:g_as_helper
-                   selector:@selector(as_active:)
-                       name:@"UIApplicationDidBecomeActiveNotification"
-                     object:nil];
-        }
-    });
+    // ★ v6.101b：只注册一次。看门狗会反复 kickoff，每次都 addObserver 会
+    //   累积成 N 个观察者（每次 App 进前台触发 N 次 as_active）。
+    if (!g_as_obs_reg) {
+        g_as_obs_reg = 1;
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+            @autoreleasepool {
+                [[NSNotificationCenter defaultCenter]
+                    addObserver:g_as_helper
+                       selector:@selector(as_active:)
+                           name:@"UIApplicationDidBecomeActiveNotification"
+                         object:nil];
+            }
+        });
+    }
+    bs_log("[autosvc] kickoff -> dispatch as_setup on main");
     [h performSelectorOnMainThread:@selector(as_setup) withObject:nil waitUntilDone:NO];
 }
 
@@ -9707,11 +9718,18 @@ static void *bs_as_svcwd(void *arg) {
                 if (bs_autosvc_pending(mk, sizeof(mk)) && strncmp(mk, "recycle", 7) == 0)
                     retry_ok = 1;
             }
-            if (retry_ok && !g_as_busy) {
+            // ★ v6.101b（2026-12-11 .219 实测）：**不能**用 g_as_busy 当闸。
+            //   现场：.bs_recycle 命中、marker 已种成 "recycle"，但 next tick 的
+            //   retry 日志一条不打 → busy 卡在 1(上一轮 as_tick 的收尾没跑完/被
+            //   挂起打断) ⇒ 回收请求被静默吞掉,port 照样撞顶。
+            //   as_setup 本身是幂等的(重置 tries + 重装 timer),重复 kickoff 无害;
+            //   真正的防抖交给 last_kick 时间窗。
+            if (retry_ok) {
                 long now = (long)time(NULL);
-                if (last_kick == 0 || now - last_kick >= 600) {
+                if (last_kick == 0 || now - last_kick >= 120) {
                     last_kick = now;
-                    bs_log("[svcwd] recycle pending alive -> kickoff autosvc (retry)");
+                    bs_log("[svcwd] recycle pending alive (busy=%d) -> kickoff autosvc",
+                           g_as_busy);
                     [BSAutosvcHelper as_kickoff];
                 }
             }
