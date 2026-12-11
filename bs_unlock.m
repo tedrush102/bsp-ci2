@@ -9396,6 +9396,13 @@ static int             g_as_busy   = 0;   // ★ v6.24j：点击流程进行中�
 //   留下 .autosvc_pending 至今未消费、Agent 17:12 已死，服务根本没被拉起。
 //   现在已 ON 也要先关再开，才能让 App 重新 spawn 一个干净的 Agent 进程。
 static long            g_as_cycle_ts = 0;
+// ★ v6.101a：本拍是否允许「强制 OFF→ON」。只有回收看门狗自己种的
+//   内容为 "recycle" 的 marker 才置 1。
+//   必须区分 —— postinst 写的是版本号（如 "v6.88"），那类 marker 在部分机器上
+//   已存活数周（.111 实测 11-16 至今未消费）。若对它们也强制 OFF，等于每次
+//   App 进前台就把**正常运行**的服务关一次，stage2 一旦失败就是永久停机。
+static int             g_as_cycle_mode = 0;
+static char            g_as_mark[64] = {0};   // 本拍 marker 内容（仅供日志判读）
 static BSAutosvcHelper *g_as_helper = nil;
 
 @implementation BSAutosvcHelper
@@ -9433,6 +9440,13 @@ static BSAutosvcHelper *g_as_helper = nil;
             }
         }
         if (hasLabel && sw) {
+            if ([sw isOn] && !g_as_cycle_mode) {
+                // 版本号 marker（postinst 遗留）：开关本来就 ON，什么都不做，
+                // 只把它消费掉。绝不拨开关 —— 拨下去就是把好机器停服。
+                bs_log("[autosvc] switch already ON (marker=%s) -> consume, no cycle",
+                       g_as_mark[0] ? g_as_mark : "?");
+                return 1;
+            }
             if ([sw isOn]) {
                 // ★ v6.101：强制 OFF → (2s) → ON，否则 App 不会重新拉起 Agent
                 if (g_as_cycle_ts == 0) {
@@ -9555,6 +9569,9 @@ static BSAutosvcHelper *g_as_helper = nil;
         [timer invalidate];
         return;
     }
+    // ★ v6.101a：只有看门狗种的 "recycle" 才允许强制 OFF→ON。
+    snprintf(g_as_mark, sizeof(g_as_mark), "%s", cur);
+    g_as_cycle_mode = (strncmp(cur, "recycle", 7) == 0);
     g_as_tries++;
     if (g_as_tries > 60) {
         bs_log("[autosvc] give up after %d tries (button not found; marker kept, retry next app start)",
@@ -9656,7 +9673,11 @@ static void *bs_as_svcwd(void *arg) {
             int has_pend = (stat(pp, &st) == 0);
             if (stat(rp, &st) == 0) {
                 unlink(rp);                       // 先消费，避免重复触发
-                if (!has_pend) {
+                // ★ v6.101a：**无条件覆盖** marker。盘上可能还躺着 postinst 写的
+                //   版本号 marker（"v6.88" 这类，.111 实测活了 25 天）；若因它存在
+                //   就跳过 seed，as_tick 会按「普通 marker 不拨开关」处理，
+                //   回收请求被静默吞掉 —— port 照样撞顶，Agent 照样被杀。
+                {
                     int fd = open(pp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
                     if (fd < 0) {
                         bs_log("[svcwd] !! seed pending failed errno=%d", errno);
@@ -9672,15 +9693,25 @@ static void *bs_as_svcwd(void *arg) {
                 }
                 bs_evt("[svcwd] .bs_recycle found -> cycle service (OFF->ON) to rebuild agent");
             }
-            // ★ 自愈：pending 一直没被消费（App 当时不在前台 / UI 没就绪 / 点了没生效），
-            //   每 10min 重新 kickoff 一轮。as_tick 自己会在 60 拍后放弃并保留 marker，
-            //   下一轮从这里再接上 —— 不会无限狂扫 UI（一轮 120s / 间隔 600s）。
+            // ★ 自愈：自己种的 recycle marker 一直没被消费（App 当时不在前台 /
+            //   UI 没就绪 / 点了没生效），每 10min 重新 kickoff 一轮。
+            //   as_tick 自己会在 60 拍后放弃并保留 marker，下一轮从这里再接上 ——
+            //   不会无限狂扫 UI（一轮 120s / 间隔 600s）。
             //   g_as_busy 期间不重入，避免两个 timer 同时拨同一个开关。
-            if (has_pend && !g_as_busy) {
+            // ★ v6.101a：只重试**内容为 recycle** 的 marker。postinst 写的版本号
+            //   marker（"v6.88" 这类）可能是几周前的遗留，服务本身是好的，
+            //   对它反复 kickoff 只会把正常服务循环停一次。
+            int retry_ok = 0;
+            if (has_pend) {
+                char mk[64];
+                if (bs_autosvc_pending(mk, sizeof(mk)) && strncmp(mk, "recycle", 7) == 0)
+                    retry_ok = 1;
+            }
+            if (retry_ok && !g_as_busy) {
                 long now = (long)time(NULL);
                 if (last_kick == 0 || now - last_kick >= 600) {
                     last_kick = now;
-                    bs_log("[svcwd] pending alive -> kickoff autosvc (retry)");
+                    bs_log("[svcwd] recycle pending alive -> kickoff autosvc (retry)");
                     [BSAutosvcHelper as_kickoff];
                 }
             }
