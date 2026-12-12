@@ -52,7 +52,7 @@ jobs:
       - name: Sanity strings
         run: |
           strings bs_unlock.dylib | grep -q "keyhunt" || (echo "MISSING keyhunt" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.101e" || (echo "MISSING v6.101e" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.101f" || (echo "MISSING v6.101f" && exit 1)
           # ★ v6.101：mach port 阈值重生 + autosvc 强制 OFF->ON 两阶段
           #   动机见源码 v6.101 注释：桩不应答 recv rep key -> 每次连接净残留 ~3.89 port
           #   -> 撞 PORT_SPACE 114727 -> 内核 SIGKILL Agent（App 服务关闭不可自愈）。
@@ -70,6 +70,14 @@ jobs:
           strings bs_unlock.dylib | grep -q "portrecycle=%d" || (echo "MISSING v6.101e portrecycle conf key" && exit 1)
           strings bs_unlock.dylib | grep -q "portrecycle=0 -> report only" || (echo "MISSING v6.101e report-only branch" && exit 1)
           strings bs_unlock.dylib | grep -q "NOT tapped (state unknown, v6.101e)" || (echo "MISSING v6.101e blind-tap removal" && exit 1)
+          # ★★★★★ v6.101f（2026-12-12）：Agent 死亡快照 —— /devlog 上行由 Agent 自己发，
+          #   Agent 一死日志立刻断流，最需要日志的时刻恰好没有日志。App 侧 svcwd 用
+          #   .bs_agent_hb 判死，把死前最后一拍 + evt/log 尾 POST /devlog?src=panic。
+          strings bs_unlock.dylib | grep -q "=== BS PANIC " || (echo "MISSING v6.101f panic snapshot header" && exit 1)
+          strings bs_unlock.dylib | grep -q "src=panic" || (echo "MISSING v6.101f panic upload url" && exit 1)
+          strings bs_unlock.dylib | grep -q "watchdog] agent GONE" || (echo "MISSING v6.101f death detection log" && exit 1)
+          strings bs_unlock.dylib | grep -q "agent-gone-onboot" || (echo "MISSING v6.101f cross-boot backfill" && exit 1)
+          strings bs_unlock.dylib | grep -q ".bs_agent_hb" || (echo "MISSING v6.101f blackbox hb path" && exit 1)
           if strings bs_unlock.dylib | grep -q "button found -> tap"; then
             echo "FATAL: blind UIButton tap path is back (can flip service OFF)" && exit 1
           fi
@@ -92,7 +100,7 @@ jobs:
           strings bs_unlock.dylib | grep -q "hard-fail CLEARED by center run evidence" || (echo "MISSING v6.66 hard-fail clear on center run" && exit 1)
           # ★ v6.67：func-nil 是本 dylib 唯一允许的自动运行路径
           strings bs_unlock.dylib | grep -q "func-nil EXEMPT: hard-fail bypassed" || (echo "MISSING v6.67 func-nil hard-fail exemption" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.101e" || (echo "MISSING v6.101e tag" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.101f" || (echo "MISSING v6.101f tag" && exit 1)
           if strings bs_unlock.dylib | grep -q "v6\.99p2"; then echo "STALE: v6.99p2 banner still present" && exit 1; fi
           # ★ v6.96：中控停止同步取证（8235「停了又自己跑」根治，2026-11-24）
           strings bs_unlock.dylib | grep -q "center stop operate captured" || (echo "MISSING v6.96 center-stop sync" && exit 1)
@@ -464,7 +472,7 @@ jobs:
           echo "=== probe variant carries the lock banner + own version tag ==="
           strings bs_unlock_probe.dylib | grep -q "probe-locked build, MODE_UNLOCK not compiled" \
             || (echo "MISSING v6.62 probe-lock banner" && exit 1)
-          strings bs_unlock_probe.dylib | grep -q "v6.101ep" || (echo "MISSING v6.101ep probe version tag" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "v6.101fp" || (echo "MISSING v6.101fp probe version tag" && exit 1)
 
           echo "=== full build must NOT carry the lock banner (macro really gated) ==="
           if strings bs_unlock.dylib | grep -q "probe-locked build"; then

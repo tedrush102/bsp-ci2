@@ -1097,9 +1097,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.101ep"
+  #define BS_DYLIB_VER     "v6.101fp"
 #else
-  #define BS_DYLIB_VER     "v6.101e"
+  #define BS_DYLIB_VER     "v6.101f"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -4231,6 +4231,40 @@ static int bs_count_local_modules(void) {
     return n;
 }
 
+/// ★★★★★ v6.101f（2026-12-12）：Agent 侧「黑匣子心跳」。
+///
+/// 现场问题（用户 12-12）：装 bspath 后「中控下发运行 → 贝塔APP服务关闭」，而
+/// `/devlog` 通道**由 Agent 自己的 puller 线程发**：Agent 一死，日志立刻断流，
+/// 云端 devlogs/<token>.log 永远停在死前最后 8KB 之内 —— 最需要日志的时刻恰好没有日志。
+///
+/// 解法：Agent 每拍（约 60s）把「当前进程的一行现场」写到 DATA_DIR/.bs_agent_hb：
+///     <epoch> pid=.. mp=.. run=.. hb=.. dev=.. prj=.. ver=..
+/// App 侧的 svcwd（30s tick）读它判 Agent 死活；一旦判死，就把这一行 + bs_evt.log
+/// 尾部 + bs_unlock.log 尾部 POST 到 /devlog?src=panic。写的是 40 字节小文件，
+/// 每拍一次，纯 POSIX，无网络、无锁、失败静默 —— 不影响主链路。
+#define AGENT_HB_PATH   DATA_DIR "/.bs_agent_hb"
+
+static void bs_agent_hb_write(int hb_ok) {
+    char buf[288];
+    int  run = -1;
+    if (g_base) {
+        volatile uint8_t *runp = (volatile uint8_t *)(g_base + OFF_RUN);
+        run = (int)(*runp);
+    }
+    int n = snprintf(buf, sizeof(buf),
+                     "%ld pid=%d mp=%d run=%d hb=%d dev=%s prj=%s ver=%s\n",
+                     (long)time(NULL), (int)getpid(), (int)g_off_mp, run,
+                     hb_ok == 1 ? 1 : 0,
+                     g_token[0] ? g_token : "-",
+                     g_prj[0] ? g_prj : "-", BS_DYLIB_VER);
+    if (n <= 0 || n >= (int)sizeof(buf)) return;
+    int fd = open(AGENT_HB_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    ssize_t w = write(fd, buf, (size_t)n);
+    (void)w;
+    close(fd);
+}
+
 /// ★ v6.23i：抹掉本地模块文件（从 bs_killswitch 抽出，供封禁期每拍复用）。
 ///   只 unlink *.lua，不动目录本身；返回抹掉的文件数。
 static int bs_wipe_local_modules(void) {
@@ -6503,6 +6537,7 @@ static void *bs_puller(void *arg) {
                 // --- (a) 心跳先行：没有授权就不发模块请求 ---
                 //  返回值：1=通过  0=网络类失败（计数）  -1=授权类拒绝（立即死）
                 int alive = bs_hb_ping(base);
+                bs_agent_hb_write(alive);   // ★★★★★ v6.101f：黑匣子心跳（见函数注释）
                 bs_devlog_upload();   // ★ v6.23k：日志尾部随拍回传云端（失败静默）
 
                 if (alive == 1) {
@@ -9722,6 +9757,196 @@ static BSAutosvcHelper *g_as_helper = nil;
 // 所以改成 App 进程内「kill 旧 Agent + posix_spawn 新 Agent」。
 //   前提已实测（.219 手工 spawn）：Agent 二进制可直接拉起，TweakInject 按
 //   可执行文件名过滤，dylib 照常注入；App 不受 Agent 退出影响（仍存活）。
+// ══════════════════════════════════════════════════════════════════════
+// ★★★★★ v6.101f（2026-12-12）：Agent 死亡快照 —— 补「最需要日志时恰好没有日志」
+// ----------------------------------------------------------------
+// 链路是自锁的：/devlog 上行由 **Agent 自己的 puller 线程**发（bs_devlog_upload）。
+// Agent 一死，云端 devlogs/<devid>.log 就永久停在死前那 8KB 窗口里；而现场
+// 99% 的故障形态恰恰是「贝塔APP服务关了」= Agent 不在了 ⇒ 远程永远只能看到
+// 「它以前活着」，看不到「它为什么没了」。
+//
+// App 侧能补，是因为 App 与 Agent 是两个进程：Agent 死了 App 通常还活着
+// （现场现象就是「服务关了、App 还在」）。svcwd 已有 30s tick，读 Agent 每拍
+// 写的 .bs_agent_hb 就能判死，然后把「死前最后一拍 + 事件专道 + 主日志尾」
+// POST 到 /devlog?src=panic。
+//
+// 云端**零改动**：/devlog 的 src 是 `[a-z]{1,16}` 通配，自动落成
+// <devid>.panic.log，后台「日志」按钮带 src=panic 即可看。
+//
+// 三条铁律：
+//   ① 只在判死时发包 —— 正常运行时零新增网络行为（不污染 2.59 的 A/B）；
+//   ② 一次死亡只报一次（.bs_panic_done 存已报的 hb epoch，跨 App 重启有效）；
+//   ③ 上传失败静默，绝不影响 Agent 重生/autosvc 任何既有动作。
+#define PANIC_DONE_PATH  DATA_DIR "/.bs_panic_done"
+static int  g_as_saw_alive     = 0;    // 本 App 生命周期内见过 Agent 活着
+static long g_as_last_panic_ts = 0;    // 上次尝试上报的时间（防抖 180s）
+
+static long bs_panic_done_ep(void) {
+    FILE *f = fopen(PANIC_DONE_PATH, "r");
+    if (!f) return 0;
+    long ep = 0;
+    if (fscanf(f, "%ld", &ep) != 1) ep = 0;
+    fclose(f);
+    return ep;
+}
+
+static void bs_panic_done_put(long ep) {
+    char b[64];
+    int  n = snprintf(b, sizeof(b), "%ld %ld\n", ep, (long)time(NULL));
+    if (n <= 0 || n >= (int)sizeof(b)) return;
+    int fd = open(PANIC_DONE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    ssize_t w = write(fd, b, (size_t)n);
+    (void)w;
+    close(fd);
+}
+
+/// 读任意文件尾部 ≤want 字节进 dst（NUL 结尾），返回实际字节数。失败返回 0。
+static size_t bs_panic_tail_to(const char *path, char *dst, size_t cap, size_t want) {
+    if (!path || !dst || cap < 2 || want < 1) return 0;
+    dst[0] = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    long sz = ftell(f);
+    if (sz <= 0) { fclose(f); return 0; }
+    long tail = sz > (long)want ? (long)want : sz;
+    if ((size_t)tail > cap - 1) tail = (long)(cap - 1);
+    if (fseek(f, sz - tail, SEEK_SET) != 0) { fclose(f); return 0; }
+    size_t rn = fread(dst, 1, (size_t)tail, f);
+    fclose(f);
+    dst[rn] = 0;
+    return rn;
+}
+
+static int bs_panic_upload(const char *why, int boot, const char *hbtxt, long hbep,
+                           int apid, int mp, int run) {
+    char host[128] = {0};
+    char devbuf[96] = {0};
+    const char *dev = g_token[0] ? g_token : "";
+    if (!dev[0] && hbtxt) {                     // App 侧 token 为空时从黑匣子行取
+        const char *q = strstr(hbtxt, "dev=");
+        if (q) {
+            q += 4;
+            size_t i = 0;
+            while (*q && *q != ' ' && *q != '\n' && i < sizeof(devbuf) - 1) devbuf[i++] = *q++;
+            devbuf[i] = 0;
+            dev = devbuf;
+        }
+    }
+    if (!dev[0]) { bs_log("[panic] no devid -> skip upload"); return -1; }
+    if (!bs_get_host_c(host, sizeof(host)) || !host[0]) {
+        bs_log("[panic] no host -> skip upload");
+        return -1;
+    }
+
+    struct stat st;
+    int m_pend = (stat(DATA_DIR "/.autosvc_pending", &st) == 0);
+    int m_rec  = (stat(DATA_DIR "/.bs_recycle", &st) == 0);
+    int m_stop = (stat(DATA_DIR "/.bs_userstop", &st) == 0);
+
+    const size_t cap = 28672;
+    char *b = (char *)malloc(cap);
+    if (!b) return -1;
+    long now = (long)time(NULL);
+    long age = hbep > 0 ? now - hbep : -1;
+    int n = snprintf(b, cap,
+        "=== BS PANIC %s ===\n"
+        "why=%s boot=%d\n"
+        "when=%ld age=%ld\n"
+        "dev=%s prj=%s port=%d tick=%d enable=%d\n"
+        "agent_pid=%d last_hb_ep=%ld last_hb_age=%lds mp=%d run=%d\n"
+        "markers: autosvc_pending=%d recycle=%d userstop=%d\n"
+        "hb_line=%s\n",
+        BS_DYLIB_VER, why ? why : "?", boot, now, age,
+        dev, g_prj, g_port, g_tick, g_enable,
+        apid, hbep, age, mp, run, m_pend, m_rec, m_stop,
+        (hbtxt && hbtxt[0]) ? hbtxt : "(none)\n");
+    if (n < 0) n = 0;
+    if ((size_t)n > cap - 128) n = (int)cap - 128;
+    size_t off = (size_t)n;
+    off += (size_t)snprintf(b + off, cap - off, "--- bs_evt.log tail ---\n");
+    off += bs_panic_tail_to(BS_EVT_PATH, b + off, cap - off, 8192);
+    if (off + 64 < cap)
+        off += (size_t)snprintf(b + off, cap - off, "\n--- bs_unlock.log tail ---\n");
+    off += bs_panic_tail_to(BS_LOG_PATH, b + off, cap - off, 8192);
+    if (off == 0 || off >= cap) { free(b); return -1; }
+
+    char url[640];
+    snprintf(url, sizeof(url), "http://%s:%d/devlog?key=%s&src=panic",
+             host, g_port, dev);
+    size_t on = 0;
+    long   code = 0;
+    unsigned char *res = bs_http_post_ex(url, "text/plain", b, off, &on, &code);
+    if (res) free(res);
+    free(b);
+    bs_log("[panic] uploaded %zu B why=%s boot=%d http=%ld", off,
+           why ? why : "?", boot, code);
+    bs_evt("[panic] agent gone snapshot sent (%zu B http=%ld boot=%d age=%lds)",
+           off, code, boot, age);
+    return (code == 200) ? 0 : -1;
+}
+
+/// 每 30s 由 svcwd 调用一次：判 Agent 死活，死了就上报快照。
+///   判活 = 黑匣子 epoch 距今 ≤180s **且** kill(pid,0) 不报 ESRCH。
+///   为什么不用 connect(agent.sock)：那会触发一次会话协商，反而多漏 mach port。
+static void bs_as_agent_watchdog(void) {
+    char hbline[320] = {0};
+    int  apid = 0, mp = -1, run = -1;
+    long hbep = 0;
+    FILE *f = fopen(AGENT_HB_PATH, "r");
+    if (!f) return;                                  // 从没写过（老 dylib / 还没起来）
+    if (fgets(hbline, sizeof(hbline), f)) {
+        char *p = hbline, *q;
+        hbep = strtol(p, &p, 10);
+        if ((q = strstr(hbline, "pid="))) apid = atoi(q + 4);
+        if ((q = strstr(hbline, "mp=")))  mp   = atoi(q + 3);
+        if ((q = strstr(hbline, "run="))) run  = atoi(q + 4);
+    }
+    fclose(f);
+    if (hbep <= 0) return;
+
+    long now = (long)time(NULL);
+    long age = now - hbep;
+    int  alive = 0;
+    // ★ 判活只认 kill(pid,0)：Agent「忙」不等于「死」——
+    //   bs_pull_modules 下载大 beta.so 时最长 300s 不写黑匣子（SO_DL_TMO_RES），
+    //   若拿 age 当判据会把「正在下载」误报成「死了」。pid 复用风险用 age 兜：
+    //   15 分钟以上的老 pid 不再相信（可能已被系统分给别的进程）。
+    if (apid > 1 && age <= 900) {
+        if (kill((pid_t)apid, 0) == 0 || errno == EPERM) alive = 1;
+    }
+    if (alive) {
+        if (!g_as_saw_alive) {
+            g_as_saw_alive = 1;
+            bs_log("[watchdog] agent alive pid=%d (death detection armed)", apid);
+        }
+        return;
+    }
+    if (now - g_as_last_panic_ts < 180) return;       // 防抖
+
+    // ① 本 App 生命周期内「活过 → 没了」：最可信的死因现场，立刻上报
+    if (g_as_saw_alive) {
+        g_as_saw_alive = 0;
+        bs_log("[watchdog] agent GONE pid=%d hb_age=%lds mp=%d run=%d -> panic",
+               apid, age, mp, run);
+        g_as_last_panic_ts = now;
+        if (bs_panic_upload("agent-gone", 0, hbline, hbep, apid, mp, run) == 0)
+            bs_panic_done_put(hbep);
+        return;
+    }
+
+    // ② 跨启动补报：上次 Agent 死的时候 App 也被一起杀了（没人上报），
+    //    这次开 App 补一次。30 分钟内才算「同一现场」，更老的当正常关机。
+    long done = bs_panic_done_ep();
+    if (hbep > done && age > 60 && age < 1800) {
+        bs_log("[watchdog] unreported death found (hb_age=%lds) -> panic boot", age);
+        g_as_last_panic_ts = now;
+        if (bs_panic_upload("agent-gone-onboot", 1, hbline, hbep, apid, mp, run) == 0)
+            bs_panic_done_put(hbep);
+    }
+}
+
 static int bs_spawn_agent(pid_t *out) {
     if (!out) return -1;
     *out = -1;
@@ -9825,6 +10050,7 @@ static void *bs_as_svcwd(void *arg) {
     for (;;) {
         sleep(30);
         @autoreleasepool {
+            bs_as_agent_watchdog();          // ★ v6.101f：先看 Agent 死活，死了就上报快照
             struct stat st;
             int has_pend = (stat(pp, &st) == 0);
             if (stat(rp, &st) == 0) {
