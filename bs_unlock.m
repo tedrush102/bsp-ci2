@@ -1097,9 +1097,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.101dp"
+  #define BS_DYLIB_VER     "v6.101ep"
 #else
-  #define BS_DYLIB_VER     "v6.101d"
+  #define BS_DYLIB_VER     "v6.101e"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -1695,6 +1695,16 @@ static int           g_off_hb_stall_logged = 0;  // ★v6.25g：心跳首次带�
 static volatile int  g_off_mp        = -1;  // 最近一次采样的 mach port 数（-1=未采过）
 static volatile long g_off_mp_ts     = 0;   // 最近一次采样时间戳
 static volatile int  g_off_recycle   = 0;   // 1 = 已请求重生（幂等，只写一次 marker）
+// ★★★★★ v6.101e（2026-12-12 现场事故：「装 2.58，中控下发运行，贝塔APP 服务就关了」）：
+//   **默认只上报、不重生**。conf 里写 `portrecycle=1` 才允许写 .bs_recycle 触发
+//   App 侧 kill + posix_spawn。
+//   为什么改默认值：2.57(v6.96) → 2.58(v6.101d) 的全部增量只有「哨兵 / svcwd /
+//   autosvc 改写」三块，而整支 dylib 里能让服务变 OFF 的路径**只有一条** ——
+//   svcwd 的 kill(agent pid)。既然现场在「中控下发运行」这一下丢服务，就必须
+//   先把它关掉做 A/B：关掉后问题消失 ⇒ 它的锅，再谈阈值；问题照旧 ⇒ 不在我们这条
+//   kill 上，去查 jetsam / 厂商 App 自身逻辑，别再盲改。
+//   mp 曲线照旧每拍随心跳上报（&mp=），不影响后续定阈值。
+static volatile int  g_off_recycle_en = 0;  // 1 = 允许 kill+spawn 重生（conf: portrecycle）
 #define OFF_MP_SOFT     63000               // 55%：只告警（日志 + 心跳 &mp= 带出）
 #define OFF_MP_HARD     94000               // 82%：请求重生（留余量给拉起/重连）
 #define OFF_MP_TTL      300                 // 采样最短间隔（秒），避免频繁 mach_port_names
@@ -2234,7 +2244,20 @@ static void off_start(int fd) {
     //   泄漏只发生在 connect，采样点天然对齐泄漏源，且不新增线程（新增线程本身就是泄漏源）。
     if (g_off_n_stub % 100 == 0) {
         int mp = off_mp_sample(1);
-        if (mp >= OFF_MP_HARD) off_request_recycle(mp);
+        if (mp >= OFF_MP_HARD) {
+            if (g_off_recycle_en) {
+                off_request_recycle(mp);
+            } else {
+                // ★ v6.101e：默认只报不动。打一次就够，别刷日志。
+                static int mp_warned = 0;
+                if (!mp_warned) {
+                    mp_warned = 1;
+                    bs_evt("[off] PORT_PRESSURE mp=%d >= %d but portrecycle=0 "
+                           "-> report only, NO kill/respawn (v6.101e default)",
+                           mp, OFF_MP_HARD);
+                }
+            }
+        }
     }
     if (!g_off_vendor_net) g_off_vendor_net = inet_addr(STAT_VENDOR_IP);
     int sv[2];
@@ -2870,6 +2893,13 @@ static void bs_load_conf(void) {
             //   0 = 退回旧的「只管 7891/7875/7880」行为（现场逃生门）。
             g_off_egress = atoi(v) ? 1 : 0;
         }
+        else if (!strcmp(k, "portrecycle")) {
+            // ★★★★★ v6.101e：mach port 撞顶前「kill + posix_spawn 重生 Agent」开关。
+            //   0（默认）= 只把 mp 随心跳上报，绝不碰进程；
+            //   1 = 老行为（mp ≥ 94000 写 .bs_recycle，App 侧 svcwd kill + spawn）。
+            //   2.58 现场事故后改默认 0：先证明「丢服务」到底是不是这条 kill 造成的。
+            g_off_recycle_en = atoi(v) ? 1 : 0;
+        }
         else if (!strcmp(k, "sohost") && v[0]) {
             // ★ v6.9：局域网中继地址（仅 beta.so 下载走它；空/缺省=直连云端）
             strncpy(g_sohost, v, sizeof(g_sohost) - 1);
@@ -2915,12 +2945,13 @@ static void bs_load_conf(void) {
     // ★ v6.12：缓存 app.plist 的中控 ip —— beta.so 中继地址直接用它（见 so_sync 下载处）
     bs_pc_ip_of_plist(g_appip, sizeof(g_appip));
 
-    bs_log("[conf] dylib=%s prj=%s port=%d tick=%d enable=%d mode=%s token=%s q=%s moddir=%s hbmiss=%d sosync=%d sofollow=%d probeupl=%d sotick=%d offstall=%d autoreload=%d crashresume=%d blockvps=%d egress=%d cardcheck=%d cardgrace=%d cardtick=%d cardhost=%s cardval=%s sohost=%s soport=%d appip=%s statip=%s",
+    bs_log("[conf] dylib=%s prj=%s port=%d tick=%d enable=%d mode=%s token=%s q=%s moddir=%s hbmiss=%d sosync=%d sofollow=%d probeupl=%d sotick=%d offstall=%d portrecycle=%d autoreload=%d crashresume=%d blockvps=%d egress=%d cardcheck=%d cardgrace=%d cardtick=%d cardhost=%s cardval=%s sohost=%s soport=%d appip=%s statip=%s",
            BS_DYLIB_VER, g_prj,
            g_port, g_tick, g_enable, g_mode == MODE_PROBE ? "probe" : "unlock",
            g_token[0] ? "(set)" : "(none)",
            g_qbuf[0] ? g_qbuf : "(none)", g_mod_dir, g_hb_max,
-           g_so_sync, g_sofollow, g_probe_upl, g_so_tick, g_offstall, g_autoreload,
+           g_so_sync, g_sofollow, g_probe_upl, g_so_tick, g_offstall, g_off_recycle_en,
+           g_autoreload,
            g_crashresume, g_block_vps, g_off_egress,
            g_cardcheck, g_cardgrace, g_cardtick,
            g_card_host, g_cardval[0] ? "(set)" : "(none)",
@@ -9450,14 +9481,24 @@ static BSAutosvcHelper *g_as_helper = nil;
         // ★ v6.101d：原来这里有一段「lenient stage2」（label 消失后无差别回补 ON），
         //   已删除 —— OFF 方案整条废弃，不再有 stage2。
         if (hasLabel && sw) {
+            // ★ v6.101e（2026-12-12 现场事故）：写控件之前**先读状态**，并且
+            //   任何分支都只在「确实 OFF」时才动它。实测过一次「已 ON 还发
+            //   valueChanged」的旧路径 —— 厂商 App 把该事件当切换处理时会直接
+            //   把服务关掉（OFF 还会让 App 自己 exit）。这条边界写死在这里。
+            BOOL was_on = [sw isOn];
             // ★ v6.101d：mode=2 —— spawn 失败后的降级路径，纯点 ON，绝不 OFF。
             if (g_as_cycle_mode == 2) {
+                if (was_on) {
+                    bs_log("[autosvc] plain ON skipped: switch already ON (mode=on) -> consume");
+                    return 1;
+                }
                 [(id)sw setOn:YES animated:NO];
                 [(id)sw sendActionsForControlEvents:(NSUInteger)4096];
-                bs_log("[autosvc] plain ON sent (mode=on, no cycle)");
+                bs_log("[autosvc] plain ON sent (mode=on, was_on=0 now_on=%d)",
+                       [sw isOn] ? 1 : 0);
                 return 1;
             }
-            if ([sw isOn]) {
+            if (was_on) {
                 // ★ v6.101d：开关已 ON ⇒ 绝不拨它。
                 //   OFF→ON 方案已**整条废弃**：.219 实锤「关闭服务」会让厂商 App
                 //   自己 exit()（无崩溃报告），App 一死就没有任何东西能再点 ON
@@ -9470,25 +9511,31 @@ static BSAutosvcHelper *g_as_helper = nil;
             }
             [(id)sw setOn:YES animated:NO];
             [(id)sw sendActionsForControlEvents:(NSUInteger)4096];         // valueChanged
-            bs_log("[autosvc] start-service switch -> set ON + valueChanged sent");
+            bs_log("[autosvc] start-service switch -> set ON + valueChanged sent (was_on=0 now_on=%d)",
+                   [sw isOn] ? 1 : 0);
             return 1;
         }
     }
 
-    // ② UIButton 兜底
+    // ② UIButton 兜底 —— ★ v6.101e **已删除**。
+    //   原来这里会无条件对所有 title/accessibilityLabel 含「启动服务」的 UIButton
+    //   发 TouchUpInside，**完全不看当前状态**。现场（2026-12-12）出现「装 2.58 后
+    //   服务本来是开的，中控一操作就变关」，时间点与 App 被激活（didBecomeActive
+    //   补点）完全重合；按钮/开关是双向控件，盲点一次就可能把 ON 点成 OFF，而
+    //   OFF 会让厂商 App 自己 exit()。整支 dylib 里不允许存在「不知道当前状态就写
+    //   控件」的路径 —— 这是本次事故的硬结论。
+    //   现在只记一条日志（保留现场可见性），绝不执行任何 action。
     for (id<BSAutoUI> v in views) {
         if (!v) continue;
         if (btnCls && [v isKindOfClass:btnCls]) {
             if ([v isHidden]) continue;
-            if ([v alpha] < 0.05) continue;
             NSString *t  = [v currentTitle];
             NSString *lb = [v accessibilityLabel];
             BOOL hit = NO;
             if (t  && [t  rangeOfString:@"启动服务"].location != NSNotFound) hit = YES;
             if (!hit && lb && [lb rangeOfString:@"启动服务"].location != NSNotFound) hit = YES;
             if (!hit) continue;
-            bs_log("[autosvc] button found -> tap (title=%s)", t ? [t UTF8String] : "?");
-            [v sendActionsForControlEvents:(NSUInteger)64];   // UIControlEventTouchUpInside
+            bs_log("[autosvc] button titled 启动服务 seen but NOT tapped (state unknown, v6.101e)");
             return 1;
         }
         {
@@ -9745,6 +9792,30 @@ static int bs_spawn_agent(pid_t *out) {
 //   就真的再也不会起来。
 // 安全边界：**只看 .bs_recycle**。绝不因为「服务没开」就擅自拉起 —— 用户主动
 //   关掉服务时必须尊重，误拉比不拉更难解释。
+// ★ v6.101e：App 进程里最小化的单键读取（App 分支在 bs_load_conf 之前就 return，
+//   拿不到 g_off_recycle_en）。只认 int 值，读不到就给默认值，不做任何副作用。
+static int bs_conf_int_key(const char *want, int dflt) {
+    FILE *fp = fopen(PULL_CONF, "r");
+    if (!fp) fp = fopen(DATA_DIR "/bs_pull.conf", "r");
+    if (!fp) return dflt;
+    int got = dflt;
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *k = line;
+        while (*k == ' ' || *k == '\t') k++;
+        char *ke = k + strlen(k);
+        while (ke > k && (ke[-1] == ' ' || ke[-1] == '\t' || ke[-1] == '\r')) *--ke = 0;
+        if (strcmp(k, want)) continue;
+        got = atoi(eq + 1) ? 1 : 0;
+        break;
+    }
+    fclose(fp);
+    return got;
+}
+
 static void *bs_as_svcwd(void *arg) {
     (void)arg;
     char rp[320], pp[320];
@@ -9757,6 +9828,25 @@ static void *bs_as_svcwd(void *arg) {
             struct stat st;
             int has_pend = (stat(pp, &st) == 0);
             if (stat(rp, &st) == 0) {
+                // ★★★★★ v6.101e（2026-12-12）：两道保险，都在 kill 之前。
+                //   ① portrecycle=0（默认）⇒ 只删 marker，绝不 kill。2.58 现场
+                //      「中控下发运行后服务关闭」就是在这一步丢的，先关掉做 A/B。
+                //   ② marker 超过 600s 未消费 ⇒ 视为陈旧（旧版残留 / Agent 早死了），
+                //      直接删。旧版只写了 pid 就 kill，pid 可能已被系统复用给别的
+                //      进程，等于随机杀一个无辜进程。
+                long mage = (long)time(NULL) - (long)st.st_mtime;
+                int  skip = 0;
+                if (!g_off_recycle_en) {
+                    bs_log("[svcwd] .bs_recycle found but portrecycle=0 -> ignore + remove (age=%lds)",
+                           mage);
+                    unlink(rp);
+                    skip = 1;
+                } else if (mage > 600) {
+                    bs_log("[svcwd] .bs_recycle stale (age=%lds > 600) -> remove, no kill", mage);
+                    unlink(rp);
+                    skip = 1;
+                }
+                if (!skip) {
                 // ★ v6.101d：marker 里带 Agent 自己的 pid，精确 kill，不枚举进程。
                 int apid = 0;
                 {
@@ -9801,7 +9891,8 @@ static void *bs_as_svcwd(void *arg) {
                         }
                     }
                 }
-            }
+            }   // ★ v6.101e：if (!skip)
+            }   // ★ v6.101e：if (stat(.bs_recycle))
             // ★ 自愈：自己种的 recycle marker 一直没被消费（App 当时不在前台 /
             //   UI 没就绪 / 点了没生效），每 10min 重新 kickoff 一轮。
             //   as_tick 自己会在 60 拍后放弃并保留 marker，下一轮从这里再接上 ——
@@ -11774,6 +11865,9 @@ static void *bs_bootstrap(void *arg) {
         // ★★★ v6.23v：App 进程分支 —— filter 扩到 App 后这里才会跑。
         //     只做「装后自动点启动服务」，其余 Agent 专属逻辑全部跳过。
         if (bs_proc_is_app()) {
+            // ★ v6.101e：App 进程自己读一次 portrecycle（默认 0）。
+            //   0 ⇒ svcwd 只清 marker、绝不 kill —— 2.58 事故的 A/B 闸门。
+            g_off_recycle_en = bs_conf_int_key("portrecycle", 0);
             // ★ v6.101：常驻 recycle 看门狗 —— 每 30s 看 Agent 有没有写 .bs_recycle，
             //   有就用「关服务→开服务」让 App 重新 spawn 一个 port 表归零的 Agent。
             {
@@ -11784,7 +11878,8 @@ static void *bs_bootstrap(void *arg) {
                 int rc = pthread_create(&th, &at, bs_as_svcwd, NULL);
                 pthread_attr_destroy(&at);
                 if (rc != 0) bs_log("[svcwd] thread create failed rc=%d", rc);
-                else         bs_log("[svcwd] recycle watchdog started (30s tick)");
+                else         bs_log("[svcwd] recycle watchdog started (30s tick, portrecycle=%d)",
+                                    g_off_recycle_en);
             }
             char asv[64];
             if (bs_autosvc_pending(asv, sizeof(asv))) {
