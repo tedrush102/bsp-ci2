@@ -52,7 +52,7 @@ jobs:
       - name: Sanity strings
         run: |
           strings bs_unlock.dylib | grep -q "keyhunt" || (echo "MISSING keyhunt" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.101h" || (echo "MISSING v6.101h" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.102" || (echo "MISSING v6.102" && exit 1)
           # ★ v6.101：mach port 阈值重生 + autosvc 强制 OFF->ON 两阶段
           #   动机见源码 v6.101 注释：桩不应答 recv rep key -> 每次连接净残留 ~3.89 port
           #   -> 撞 PORT_SPACE 114727 -> 内核 SIGKILL Agent（App 服务关闭不可自愈）。
@@ -84,6 +84,17 @@ jobs:
           strings bs_unlock.dylib | grep -q "death recovery #%d" || (echo "MISSING v6.101h auto respawn" && exit 1)
           strings bs_unlock.dylib | grep -q "respawn suppressed" || (echo "MISSING v6.101h respawn backoff" && exit 1)
           strings bs_unlock.dylib | grep -q "agentrespawn" || (echo "MISSING v6.101h agentrespawn conf key" && exit 1)
+          # ★★★★★ v6.102（2026-12-12）：远程会诊执行器（RC）——
+          #   客户设备全部越狱但**没有 openssh / scp**，出问题无法登录取日志。
+          #   云端 devcmd 队列 → /hb 应答带 cmd/carg → 白名单执行 → POST /devlog?src=cmd。
+          #   三条铁律：绝不 shell / 路径白名单 / 只读为主。下面三条反向断言就是在守这三条。
+          strings bs_unlock.dylib | grep -q "=== BS RC diag " || (echo "MISSING v6.102 rc diag report" && exit 1)
+          strings bs_unlock.dylib | grep -q "\[rc\] exec cmd=" || (echo "MISSING v6.102 rc exec log" && exit 1)
+          strings bs_unlock.dylib | grep -q "path rejected" || (echo "MISSING v6.102 rc path whitelist" && exit 1)
+          strings bs_unlock.dylib | grep -q "=== BS RC unsupported ===" || (echo "MISSING v6.102 rc unsupported branch" && exit 1)
+          if strings bs_unlock.dylib | grep -qE "popen\(|system\(|/bin/sh"; then
+            echo "FATAL: shell execution path found in dylib (RC must be whitelist-only)" && exit 1
+          fi
           if strings bs_unlock.dylib | grep -q "button found -> tap"; then
             echo "FATAL: blind UIButton tap path is back (can flip service OFF)" && exit 1
           fi
@@ -106,7 +117,7 @@ jobs:
           strings bs_unlock.dylib | grep -q "hard-fail CLEARED by center run evidence" || (echo "MISSING v6.66 hard-fail clear on center run" && exit 1)
           # ★ v6.67：func-nil 是本 dylib 唯一允许的自动运行路径
           strings bs_unlock.dylib | grep -q "func-nil EXEMPT: hard-fail bypassed" || (echo "MISSING v6.67 func-nil hard-fail exemption" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.101h" || (echo "MISSING v6.101h tag" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.102" || (echo "MISSING v6.102 tag" && exit 1)
           if strings bs_unlock.dylib | grep -q "v6\.99p2"; then echo "STALE: v6.99p2 banner still present" && exit 1; fi
           # ★ v6.96：中控停止同步取证（8235「停了又自己跑」根治，2026-11-24）
           strings bs_unlock.dylib | grep -q "center stop operate captured" || (echo "MISSING v6.96 center-stop sync" && exit 1)
@@ -478,7 +489,7 @@ jobs:
           echo "=== probe variant carries the lock banner + own version tag ==="
           strings bs_unlock_probe.dylib | grep -q "probe-locked build, MODE_UNLOCK not compiled" \
             || (echo "MISSING v6.62 probe-lock banner" && exit 1)
-          strings bs_unlock_probe.dylib | grep -q "v6.101hp" || (echo "MISSING v6.101hp probe version tag" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "v6.102p" || (echo "MISSING v6.102p probe version tag" && exit 1)
 
           echo "=== full build must NOT carry the lock banner (macro really gated) ==="
           if strings bs_unlock.dylib | grep -q "probe-locked build"; then

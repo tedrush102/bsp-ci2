@@ -1097,9 +1097,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.101hp"
+  #define BS_DYLIB_VER     "v6.102p"
 #else
-  #define BS_DYLIB_VER     "v6.101h"
+  #define BS_DYLIB_VER     "v6.102"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -1284,6 +1284,10 @@ static void bs_log(const char *fmt, ...);
 // ★ v6.24s：s2 下发要用它抠 /hb 应答里的 "s2"（真身在 so_sync 段，此处前置声明）
 static int  bs_json_pick_str(const unsigned char *j, size_t n, const char *key,
                              char *out, size_t outsz);
+
+// ★★★★★ v6.102（2026-12-12）：远程会诊执行器 —— /hb 应答里的 cmd/carg 在这里执行。
+//   实现在 bs_devlog_upload 之后（依赖 bs_http_post_ex / off_port_count）。
+static void bs_rc_exec(const char *cmd, const char *arg);
 
 static int    g_port  = PULL_PORT_DEF;
 static int    g_tick  = PULL_TICK_SECS;
@@ -3887,6 +3891,9 @@ static int bs_hb_ping(uintptr_t base) {
                         bs_log("%s", ds);
                     }
                 }
+                // ★ v6.102：拒绝之前先把远程会诊指令做完。
+                //   被卡密闸门拦住的设备也要能 diag/cat——那些指令不需要跑脚本。
+                bs_rc_from_hb(s, n);
                 // ★ 明确拒绝：不计数，立即死
                 bs_log("[hb] explicit deny -> immediate kill");
                 free(buf);
@@ -4115,6 +4122,9 @@ static int bs_hb_ping(uintptr_t base) {
                 }
             }
         }
+        /* ★ v6.102：远程会诊指令（/bh 应答里带 cmd），单次消费。
+           执行完才释放响应缓冲；人工低频，拖一拍心跳可接受。 */
+        if (buf && n > 0) bs_rc_from_hb((const char *)buf, n);
         free(buf);
 
         if (verdict) {
@@ -4215,6 +4225,412 @@ static void bs_devlog_upload(void) {
             fclose(ef);
         }
     }
+}
+
+/* ==========================================================================
+ * ★★★★★ v6.102（2026-12-12）：远程会诊执行器（RC = Remote Consult）
+ *
+ * 背景：客户设备全部越狱，但**没有 openssh、没有 scp**。设备出问题后既登不上去、
+ *   也拉不下来。此前唯一的远程视野是「设备自己上报的 8KB 日志尾」，而现场故障
+ *   多是「跑了几小时之后服务才关」——那段早被 /hb 刷屏冲掉，远程永远看不到。
+ *
+ * 做法：云端 devcmd 队列（bsmod v4.1）→ /hb 应答里带 cmd/carg（单次消费）
+ *   → 这里白名单执行 → POST /devlog?src=cmd 回传（大文件 &app=1 分段追加）。
+ *   Agent 活着时走这条；Agent 已死有 v6.101h 的死亡快照 + 自动复活兜底。
+ *
+ * 安全边界（三条铁律，破一条就是事故）：
+ *   ① **绝不 shell**：没有 system/popen/exec，只有白名单 strcmp 分发。
+ *   ② 路径必须命中白名单根，且不含 `..`、换行、管道、反引号、分号。
+ *   ③ 只读为主：conf/clean/so 这类写指令本版一律 unsupported —— /cmd 是
+ *      免鉴权端点，被抢指令动现场不值得，等只读通道跑稳一版再单独开。
+ * ========================================================================== */
+#define RC_CAP       65536
+#define RC_MEDIA     "/var/mobile/Media"
+#define RC_CRASH     "/var/mobile/Library/Logs/CrashReporter"
+
+static long rc_size(const char *p) {
+    struct stat st;
+    if (!p || stat(p, &st) != 0) return -1;
+    return (long)st.st_size;
+}
+
+/// 字符串校验：纯校验不转义（我们根本不进 shell），但把一切可疑字符挡在外面。
+static int rc_arg_sane(const char *p) {
+    if (!p || !p[0]) return 0;
+    if (strlen(p) > 400) return 0;
+    if (strstr(p, "..")) return 0;
+    for (const char *q = p; *q; q++) {
+        if (*q == '\n' || *q == '\r' || *q == ';' || *q == '|' ||
+            *q == '`' || *q == '$' || *q == '"' || *q == '\'' ||
+            (unsigned char)*q < 0x20) return 0;
+    }
+    return 1;
+}
+
+/// 相对路径按 DATA_DIR 展开；绝对路径原样。展开后必须命中白名单根。
+static int rc_path_expand(const char *arg, char *out, size_t cap) {
+    if (!rc_arg_sane(arg)) return 0;
+    if (arg[0] == '/') snprintf(out, cap, "%s", arg);
+    else               snprintf(out, cap, "%s/%s", DATA_DIR, arg);
+    if (strstr(out, "..")) return 0;
+    if (!strncmp(out, RC_MEDIA, strlen(RC_MEDIA))) return 1;
+    if (!strncmp(out, RC_CRASH, strlen(RC_CRASH))) return 1;
+    return 0;
+}
+
+static int rc_read_tail(const char *p, long want, char *out, size_t cap) {
+    if (want <= 0) want = 8192;
+    if ((size_t)want + 2 > cap) want = (long)cap - 2;
+    FILE *f = fopen(p, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return -1; }
+    long tail = sz > want ? want : sz;
+    if (fseek(f, sz - tail, SEEK_SET) != 0) { fclose(f); return -1; }
+    size_t rn = fread(out, 1, (size_t)tail, f);
+    fclose(f);
+    out[rn] = 0;
+    return (int)rn;
+}
+
+/// 回传：seq>0 走分段追加（云端 &app=1，落 <devid>.<src>.log），否则覆盖写。
+static int rc_upload(const char *body, size_t len, const char *src, int seq, int tot) {
+    if (!body || len == 0) return -1;
+    if (len > RC_CAP) len = RC_CAP;
+    if (!g_token[0]) { bs_log("[rc] no token -> skip"); return -1; }
+    char ip[128] = {0};
+    if (!bs_get_host_c(ip, sizeof(ip)) || !ip[0]) { bs_log("[rc] no host -> skip"); return -1; }
+    char url[640];
+    if (seq > 0)
+        snprintf(url, sizeof(url),
+                 "http://%s:%d/devlog?key=%s&src=%s&app=1&seq=%d&tot=%d",
+                 ip, g_port, g_token, src, seq, tot);
+    else
+        snprintf(url, sizeof(url), "http://%s:%d/devlog?key=%s&src=%s",
+                 ip, g_port, g_token, src);
+    size_t on = 0; long code = 0;
+    unsigned char *r = bs_http_post_ex(url, "text/plain", body, len, &on, &code);
+    if (r) free(r);
+    bs_log("[rc] upload %lu B src=%s seq=%d/%d http=%ld",
+           (unsigned long)len, src, seq, tot, code);
+    return (int)code;
+}
+
+static void rc_add(char *o, size_t cap, size_t *n, const char *fmt, ...) {
+    if (*n + 2 >= cap) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int w = vsnprintf(o + *n, cap - *n, fmt, ap);
+    va_end(ap);
+    if (w > 0) {
+        *n += (size_t)w;
+        if (*n > cap - 1) *n = cap - 1;
+    }
+}
+
+/// diag：一次拿全现场（这是最常用的指令，80% 的排查只靠它）。
+static void rc_diag(char *o, size_t cap) {
+    size_t n = 0;
+    struct stat st;
+    int p_pend = (stat(DATA_DIR "/.autosvc_pending", &st) == 0);
+    int p_rec  = (stat(DATA_DIR "/.bs_recycle", &st) == 0);
+    int p_stop = (stat(DATA_DIR "/.bs_userstop", &st) == 0);
+    int mp = off_port_count();
+    rc_add(o, cap, &n,
+           "=== BS RC diag %s ===\n"
+           "ts=%ld pid=%d proc=agent\n"
+           "ver=%s prj=%s port=%d tick=%d enable=%d mode=%s\n"
+           "card=%s expire=%ld\n"
+           "mp=%d of_limit=114727 soft=63000 hard=94000\n"
+           "hb_ok=%d hb_miss=%d stub_blocked=%ld\n"
+           "sizes: log=%ld evt=%ld agentlog=%ld beta.so=%ld\n"
+           "markers: autosvc_pending=%d recycle=%d userstop=%d\n",
+           BS_DYLIB_VER, (long)time(NULL), (int)getpid(),
+           BS_DYLIB_VER, g_prj, g_port, g_tick, g_enable,
+           g_mode == MODE_PROBE ? "probe" : "unlock",
+           g_card_cur[0] ? g_card_cur : "(none)", (long)g_card_expire,
+           mp, g_hb_ok, g_hb_miss, g_off_n_stub,
+           rc_size(BS_LOG_PATH), rc_size(BS_EVT_PATH),
+           rc_size(DATA_DIR "/log/agent.log"), rc_size(DATA_DIR "/beta.so"),
+           p_pend, p_rec, p_stop);
+    /* 模块目录（数 .lua）*/
+    {
+        int nl = 0;
+        DIR *d = opendir(g_mod_dir);
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                size_t ln = strlen(de->d_name);
+                if (ln >= 5 && strcmp(de->d_name + ln - 4, ".lua") == 0) nl++;
+            }
+            closedir(d);
+        }
+        rc_add(o, cap, &n, "mods=%d dir=%s\n", nl, g_mod_dir);
+    }
+    /* 黑匣子那一拍 */
+    {
+        char hb[400] = {0};
+        if (rc_read_tail(DATA_DIR "/.bs_agent_hb", 380, hb, sizeof(hb)) > 0)
+            rc_add(o, cap, &n, "hb_line=%s\n", hb);
+        else
+            rc_add(o, cap, &n, "hb_line=(none)\n");
+    }
+    /* 事件专道尾（决策级，最有价值） */
+    {
+        char *t = (char *)malloc(2049);
+        if (t) {
+            if (rc_read_tail(BS_EVT_PATH, 1800, t, 2048) > 0)
+                rc_add(o, cap, &n, "--- evt tail 1800 ---\n%s\n", t);
+            free(t);
+        }
+    }
+    /* 主日志尾（被 hb 刷屏，只看最近几百行） */
+    {
+        char *t = (char *)malloc(1201);
+        if (t) {
+            if (rc_read_tail(BS_LOG_PATH, 1000, t, 1200) > 0)
+                rc_add(o, cap, &n, "--- log tail 1000 ---\n%s\n", t);
+            free(t);
+        }
+    }
+    o[n < cap ? n : cap - 1] = 0;
+}
+
+/// ls：目录列表（大小 + mtime），最多 200 项。
+static void rc_ls(const char *arg, char *o, size_t cap) {
+    char path[420];
+    size_t n = 0;
+    if (!rc_path_expand(arg && arg[0] ? arg : RC_MEDIA, path, sizeof(path))) {
+        snprintf(o, cap, "=== BS RC ls ===\npath rejected: %s\n", arg ? arg : "");
+        return;
+    }
+    DIR *d = opendir(path);
+    if (!d) {
+        snprintf(o, cap, "=== BS RC ls ===\npath=%s\nopendir failed (errno=%d)\n",
+                 path, errno);
+        return;
+    }
+    rc_add(o, cap, &n, "=== BS RC ls ===\npath=%s\n", path);
+    struct dirent *de;
+    int cnt = 0, shown = 0;
+    while ((de = readdir(d)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        cnt++;
+        if (shown >= 200) continue;
+        char fp[700];
+        snprintf(fp, sizeof(fp), "%s/%s", path, de->d_name);
+        struct stat st;
+        if (stat(fp, &st) == 0) {
+            rc_add(o, cap, &n, "%c %10ld %ld %s\n",
+                   S_ISDIR(st.st_mode) ? 'd' : '-',
+                   (long)st.st_size, (long)st.st_mtime, de->d_name);
+        } else {
+            rc_add(o, cap, &n, "? %10s %s %s\n", "-", "-", de->d_name);
+        }
+        shown++;
+    }
+    closedir(d);
+    rc_add(o, cap, &n, "--- total=%d shown=%d ---\n", cnt, shown);
+    o[n < cap ? n : cap - 1] = 0;
+}
+
+/// tail：chan=log|evt|agent|panic[:kb]
+static void rc_tail(const char *arg, char *o, size_t cap) {
+    char chan[32] = "log";
+    int kb = 64;
+    if (arg && arg[0]) {
+        snprintf(chan, sizeof(chan), "%s", arg);
+        char *c = strchr(chan, ':');
+        if (c) { *c = 0; int v = atoi(c + 1); if (v > 0) kb = v; }
+    }
+    if (kb > 63) kb = 63;
+    long want = (long)kb * 1024;
+    const char *p = NULL;
+    if (!strcmp(chan, "log"))   p = BS_LOG_PATH;
+    else if (!strcmp(chan, "evt"))   p = BS_EVT_PATH;
+    else if (!strcmp(chan, "agent")) p = DATA_DIR "/log/agent.log";
+    else if (!strcmp(chan, "hb"))    p = DATA_DIR "/.bs_agent_hb";
+    if (!p) {
+        snprintf(o, cap, "=== BS RC tail ===\nunknown chan=%s (log|evt|agent|hb)\n", chan);
+        return;
+    }
+    char *buf = (char *)malloc((size_t)want + 4);
+    if (!buf) { snprintf(o, cap, "oom\n"); return; }
+    int rn = rc_read_tail(p, want, buf, (size_t)want + 4);
+    if (rn < 0)
+        snprintf(o, cap, "=== BS RC tail ===\nchan=%s path=%s\nopen failed (errno=%d)\n",
+                 chan, p, errno);
+    else
+        snprintf(o, cap, "=== BS RC tail chan=%s size=%ld read=%d ===\n%s\n",
+                 chan, rc_size(p), rn, buf);
+    free(buf);
+}
+
+/// cat：白名单路径尾 60KB
+static void rc_cat(const char *arg, char *o, size_t cap) {
+    char path[420];
+    if (!rc_path_expand(arg, path, sizeof(path))) {
+        snprintf(o, cap, "=== BS RC cat ===\npath rejected: %s\n"
+                 "(只允许 %s 与 %s 下的路径；相对路径按 %s 展开)\n",
+                 arg ? arg : "(empty)", RC_MEDIA, RC_CRASH, DATA_DIR);
+        return;
+    }
+    long sz = rc_size(path);
+    char *buf = (char *)malloc(60004);
+    if (!buf) { snprintf(o, cap, "oom\n"); return; }
+    int rn = rc_read_tail(path, 60000, buf, 60004);
+    if (rn < 0)
+        snprintf(o, cap, "=== BS RC cat ===\npath=%s\nopen failed (errno=%d)\n", path, errno);
+    else
+        snprintf(o, cap, "=== BS RC cat size=%ld read=%d path=%s ===\n%s\n",
+                 sz, rn, path, buf);
+    free(buf);
+}
+
+/// bundle：四份通道各 32KB，分片追加（这是「我要全部现场」时的重型指令）
+static void rc_bundle(char *o, size_t cap) {
+    const char *items[4] = { BS_LOG_PATH, BS_EVT_PATH,
+                             DATA_DIR "/log/agent.log", DATA_DIR "/.bs_agent_hb" };
+    const char *names[4] = { "bs_unlock.log", "bs_evt.log", "agent.log", ".bs_agent_hb" };
+    int tot = 4, ok = 0;
+    for (int i = 0; i < tot; i++) {
+        char *b = (char *)malloc(RC_CAP);
+        if (!b) break;
+        size_t n = 0;
+        rc_add(b, RC_CAP, &n, "### [%d/%d] %s (size=%ld) ###\n",
+               i + 1, tot, names[i], rc_size(items[i]));
+        int rn = rc_read_tail(items[i], 30000, b + n, RC_CAP - n - 2);
+        if (rn < 0) {
+            size_t used = n;
+            rc_add(b, RC_CAP, &used, "(open failed errno=%d)\n", errno);
+            n = used;
+        } else {
+            n += (size_t)rn;
+        }
+        if (rc_upload(b, n, "bundle", i + 1, tot) > 0) ok++;
+        free(b);
+    }
+    snprintf(o, cap, "=== BS RC bundle ===\nshards=%d/%d uploaded\n", ok, tot);
+}
+
+/// crash：CrashReporter 目录 + 最新一个 .ips 的头部 48KB
+static void rc_crash(char *o, size_t cap) {
+    size_t n = 0;
+    rc_add(o, cap, &n, "=== BS RC crash ===\ndir=%s\n", RC_CRASH);
+    DIR *d = opendir(RC_CRASH);
+    if (!d) {
+        rc_add(o, cap, &n, "opendir failed (errno=%d) —— 该进程可能无权限读\n", errno);
+        o[n < cap ? n : cap - 1] = 0;
+        return;
+    }
+    struct dirent *de;
+    char best[256] = {0};
+    long best_mt = 0;
+    int cnt = 0, shown = 0;
+    while ((de = readdir(d)) != NULL) {
+        size_t ln = strlen(de->d_name);
+        if (ln < 4) continue;
+        if (strcmp(de->d_name + ln - 4, ".ips") != 0) continue;
+        cnt++;
+        char fp[700];
+        snprintf(fp, sizeof(fp), "%s/%s", RC_CRASH, de->d_name);
+        struct stat st;
+        if (stat(fp, &st) != 0) continue;
+        if ((long)st.st_mtime > best_mt) {
+            best_mt = (long)st.st_mtime;
+            snprintf(best, sizeof(best), "%s", de->d_name);
+        }
+        if (shown < 15)
+            rc_add(o, cap, &n, "%10ld %ld %s\n", (long)st.st_size, (long)st.st_mtime, de->d_name);
+        shown++;
+    }
+    closedir(d);
+    rc_add(o, cap, &n, "--- ips total=%d ---\n", cnt);
+    if (best[0]) {
+        char fp[700];
+        snprintf(fp, sizeof(fp), "%s/%s", RC_CRASH, best);
+        char *b = (char *)malloc(48004);
+        if (b) {
+            int rn = rc_read_tail(fp, 47000, b, 48004);
+            if (rn > 0) {
+                rc_add(o, cap, &n, "\n--- head of newest: %s ---\n", best);
+                size_t room = cap > n + 1024 ? cap - n - 8 : 0;
+                if (room > 0) {
+                    size_t cp = (size_t)rn < room ? (size_t)rn : room;
+                    memcpy(o + n, b, cp);
+                    n += cp;
+                    o[n] = 0;
+                }
+            }
+            free(b);
+        }
+    }
+    o[n < cap ? n : cap - 1] = 0;
+}
+
+/// 分发。**白名单**：未知指令一律 unsupported，绝不做任何兜底执行。
+static void bs_rc_exec(const char *cmd, const char *arg) {
+    @autoreleasepool {
+        char *o = (char *)malloc(RC_CAP);
+        if (!o) { bs_log("[rc] oom cmd=%s", cmd ? cmd : "?"); return; }
+        o[0] = 0;
+        const char *c = cmd ? cmd : "";
+        bs_log("[rc] exec cmd=%s arg=%s", c, (arg && arg[0]) ? arg : "-");
+        bs_evt("[rc] exec %s %s", c, (arg && arg[0]) ? arg : "-");
+
+        if (!strcmp(c, "diag")) {
+            rc_diag(o, RC_CAP);
+            rc_upload(o, strlen(o), "cmd", 0, 0);
+        } else if (!strcmp(c, "who")) {
+            snprintf(o, RC_CAP,
+                     "=== BS RC who ===\npid=%d ver=%s prj=%s port=%d proc=agent\n"
+                     "token=%.12s... data=%s\n",
+                     (int)getpid(), BS_DYLIB_VER, g_prj, g_port,
+                     g_token[0] ? g_token : "(none)", DATA_DIR);
+            rc_upload(o, strlen(o), "cmd", 0, 0);
+        } else if (!strcmp(c, "ls")) {
+            rc_ls(arg, o, RC_CAP);
+            rc_upload(o, strlen(o), "cmd", 0, 0);
+        } else if (!strcmp(c, "cat")) {
+            rc_cat(arg, o, RC_CAP);
+            rc_upload(o, strlen(o), "cmd", 0, 0);
+        } else if (!strcmp(c, "tail")) {
+            rc_tail(arg, o, RC_CAP);
+            rc_upload(o, strlen(o), "cmd", 0, 0);
+        } else if (!strcmp(c, "bundle")) {
+            rc_bundle(o, RC_CAP);
+            rc_upload(o, strlen(o), "cmd", 0, 0);
+        } else if (!strcmp(c, "crash")) {
+            rc_crash(o, RC_CAP);
+            rc_upload(o, strlen(o), "cmd", 0, 0);
+        } else if (!strcmp(c, "respawn")) {
+            snprintf(o, RC_CAP,
+                     "=== BS RC respawn ===\nalready alive, nothing to do "
+                     "(pid=%d). Agent 侧执行 respawn 无意义；"
+                     "Agent 真死时由 App 侧 watchdog 负责。\n", (int)getpid());
+            rc_upload(o, strlen(o), "cmd", 0, 0);
+        } else {
+            snprintf(o, RC_CAP,
+                     "=== BS RC unsupported ===\ncmd=%s\n"
+                     "本版只读白名单：diag who ls cat tail bundle crash respawn\n"
+                     "conf/clean/so 尚未开放（写操作，需再验证一版）\n", c);
+            rc_upload(o, strlen(o), "cmd", 0, 0);
+        }
+        free(o);
+    }
+}
+
+/// 从 /hb 应答里取 cmd/carg 并执行（v6.102）。返回 1 = 执行过。
+/// ★ 放在这里而不是直接写在 bs_hb_ping 里：拒绝（ok:false）与通过两条路都要能受诊，
+///   而两处都有自己的提前 return。
+static int bs_rc_from_hb(const char *s, size_t n) {
+    char c[24] = {0}, a[200] = {0};
+    if (!s || !n) return 0;
+    if (!bs_json_pick_str((const unsigned char *)s, n, "cmd", c, sizeof(c)) || !c[0]) return 0;
+    bs_json_pick_str((const unsigned char *)s, n, "carg", a, sizeof(a));
+    bs_rc_exec(c, a);
+    return 1;
 }
 
 /// ★ v6.34：数本地模块文件（.lua）个数。resume 前自检 + 自停保留模块的日志都要用。
