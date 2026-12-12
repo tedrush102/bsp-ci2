@@ -4172,6 +4172,7 @@ static void bs_devlog_upload(void) {
        理由：1881 台实测，主日志 8KB 被 [hb]/[pull] 刷屏，只覆盖 6~12 分钟（价值低）；
        agent.log 多数时候没变却照样 POST（纯浪费）。真要细节用远程会诊 tail/bundle 现取。
        logup=1 恢复老行为（conf 键，不需要换包）。 */
+    char ip[128] = {0};          // ★ v6.102：提到函数级（evt 专道在 g_logup 块外，也要用它）
     if (g_logup) {
         FILE *f = fopen(BS_LOG_PATH, "rb");
         if (!f) return;
@@ -4185,7 +4186,6 @@ static void bs_devlog_upload(void) {
         fclose(f);
         if (rn == 0) return;
         last_size = sz;
-        char ip[128] = {0};
         if (!bs_get_host_c(ip, sizeof(ip))) return;
         char url[512];
         snprintf(url, sizeof(url), "http://%s:%d/devlog?key=%s", ip, g_port, g_token);
@@ -4223,6 +4223,10 @@ static void bs_devlog_upload(void) {
         }
 
     }
+
+    /* ★ v6.102：logup=0 时上面那个块整体跳过，ip 还是空的。
+       事件专道是现在唯一的常规通道，必须自己取一次端点。 */
+    if (!ip[0] && !bs_get_host_c(ip, sizeof(ip))) return;
 
     // ★ v6.24r：事件专道（&src=evt）—— bs_evt.log 只记决策级事件，增长极慢，
     //   8KB 可覆盖数周。主日志被 [pull]/[hb]/rep-key 刷到只剩 6~12 分钟时，
