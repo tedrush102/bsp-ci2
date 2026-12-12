@@ -1097,9 +1097,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.101gp"
+  #define BS_DYLIB_VER     "v6.101hp"
 #else
-  #define BS_DYLIB_VER     "v6.101g"
+  #define BS_DYLIB_VER     "v6.101h"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -9782,6 +9782,9 @@ static int  g_as_saw_alive     = 0;    // 本 App 生命周期内见过 Agent �
 static long g_as_last_panic_ts = 0;    // 上次尝试上报的时间（防抖 180s）
 
 static int  bs_conf_str_key(const char *want, char *out, size_t cap);   // v6.101f（实现见 bs_conf_int_key 旁）
+static int  bs_spawn_agent(pid_t *out);                                // v6.101d（实现见下方）
+static int  g_as_respawn_n = 0;      // v6.101h：本 App 生命周期内「死后自动复活」次数
+static int  g_as_respawn_en = -1;    // v6.101h：conf `agentrespawn`（缺省 1），-1=未读
 
 static long bs_panic_done_ep(void) {
     FILE *f = fopen(PANIC_DONE_PATH, "r");
@@ -9870,16 +9873,30 @@ static int bs_panic_upload(const char *why, int boot, const char *hbtxt, long hb
     if (!b) return -1;
     long now = (long)time(NULL);
     long age = hbep > 0 ? now - hbep : -1;
+    // ★ v6.101h：头部元数据必须**准确**，否则判读时会被误导。
+    //   App 进程不跑 bs_load_conf()，g_prj/g_port/g_tick/g_enable 全是编译期默认
+    //   （.219 实测第一版打出 "prj=sjz port=8080 tick=300" —— 全是假的）。
+    //   ⇒ prj/ver 从黑匣子行取（Agent 写的真值），port/tick/enable 从 conf 读。
+    char prjv[48] = {0}, verv[32] = {0}, pv[32] = {0}, tv[32] = {0}, ev[32] = {0};
+    if (hbtxt) {
+        char *q;
+        if ((q = strstr(hbtxt, "prj="))) sscanf(q + 4, "%47s", prjv);
+        if ((q = strstr(hbtxt, "ver="))) sscanf(q + 4, "%31s", verv);
+    }
+    bs_conf_str_key("port", pv, sizeof(pv));
+    bs_conf_str_key("tick", tv, sizeof(tv));
+    bs_conf_str_key("enable", ev, sizeof(ev));
     int n = snprintf(b, cap,
         "=== BS PANIC %s ===\n"
         "why=%s boot=%d\n"
         "when=%ld age=%ld\n"
-        "dev=%s prj=%s port=%d tick=%d enable=%d\n"
+        "dev=%s prj=%s ver=%s port=%s tick=%s enable=%s\n"
         "agent_pid=%d last_hb_ep=%ld last_hb_age=%lds mp=%d run=%d\n"
         "markers: autosvc_pending=%d recycle=%d userstop=%d\n"
         "hb_line=%s\n",
         BS_DYLIB_VER, why ? why : "?", boot, now, age,
-        dev, g_prj, g_port, g_tick, g_enable,
+        dev, prjv[0] ? prjv : g_prj, verv[0] ? verv : BS_DYLIB_VER,
+        pv[0] ? pv : "?", tv[0] ? tv : "?", ev[0] ? ev : "?",
         apid, hbep, age, mp, run, m_pend, m_rec, m_stop,
         (hbtxt && hbtxt[0]) ? hbtxt : "(none)\n");
     if (n < 0) n = 0;
@@ -9910,6 +9927,7 @@ static int bs_panic_upload(const char *why, int boot, const char *hbtxt, long hb
 ///   判活 = 黑匣子 epoch 距今 ≤180s **且** kill(pid,0) 不报 ESRCH。
 ///   为什么不用 connect(agent.sock)：那会触发一次会话协商，反而多漏 mach port。
 static void bs_as_agent_watchdog(void) {
+    if (g_as_respawn_en < 0) g_as_respawn_en = bs_conf_int_key("agentrespawn", 1);
     char hbline[320] = {0};
     int  apid = 0, mp = -1, run = -1;
     long hbep = 0;
@@ -9944,7 +9962,7 @@ static void bs_as_agent_watchdog(void) {
     }
     if (now - g_as_last_panic_ts < 180) return;       // 防抖
 
-    // ① 本 App 生命周期内「活过 → 没了」：最可信的死因现场，立刻上报
+    // ① 本 App 生命周期内「活过 → 没了」：最可信的死因现场，立刻上报 + 自动复活
     if (g_as_saw_alive) {
         g_as_saw_alive = 0;
         bs_log("[watchdog] agent GONE pid=%d hb_age=%lds mp=%d run=%d -> panic",
@@ -9952,6 +9970,34 @@ static void bs_as_agent_watchdog(void) {
         g_as_last_panic_ts = now;
         if (bs_panic_upload("agent-gone", 0, hbline, hbep, apid, mp, run) == 0)
             bs_panic_done_put(hbep);
+
+        // ★★★★★ v6.101h：自动复活（这是 2.58/2.59 事故真正的根治手段）。
+        //   背景：Agent 没有 launchd KeepAlive，App 也不会自愈（.111 实测），
+        //   所以 Agent 一旦退出（jetsam / 崩溃 / mach port 撞顶 SIGKILL），
+        //   设备上就**没有任何东西**会把它拉起来 —— 服务永久停在「关闭」。
+        //   以前唯一的拉起通道是「启动服务」开关，而 OFF→ON 会让 App 自己 exit()。
+        //   现在有了 .bs_agent_hb 判活，App 可以不走 UI 直接 posix_spawn（.219 实测可用）。
+        //
+        //   退避（必须严格，否则崩溃循环会烧电）：
+        //     · 两次复活间隔 ≥120s（复用 g_as_last_respawn，与 recycle 共用）
+        //     · 单次 App 生命周期最多 5 次
+        //     · 复活后若 2 分钟内又死，自然落进上面的 120s 闸，不会连续狂 spawn
+        if (g_as_respawn_en && g_as_respawn_n < 5 && now - g_as_last_respawn >= 120) {
+            g_as_respawn_n++;
+            g_as_last_respawn = now;
+            pid_t np = -1;
+            if (bs_spawn_agent(&np) == 0) {
+                bs_log("[watchdog] agent respawned pid=%d (death recovery #%d)",
+                       (int)np, g_as_respawn_n);
+                bs_evt("[watchdog] agent death recovery #%d -> respawned pid=%d",
+                       g_as_respawn_n, (int)np);
+            } else {
+                bs_log("[watchdog] respawn FAILED (death recovery #%d)", g_as_respawn_n);
+            }
+        } else {
+            bs_log("[watchdog] respawn suppressed (n=%d last=%lds ago)",
+                   g_as_respawn_n, now - g_as_last_respawn);
+        }
         return;
     }
 
