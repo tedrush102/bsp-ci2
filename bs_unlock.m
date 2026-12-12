@@ -6369,6 +6369,24 @@ static int bs_so_cache_restore(void) {
     return ok;
 }
 
+/// ★ v6.103：母本缺失时用盘上当前的好包补种一次（升级到本版本后的第一次）。
+///   动机：刚升级时 .bsp_cache 还是空的，若等到下次写包才建母本，那中间每次
+///   App 重启仍要走一次全量下载。这里直接用现有可解析的 beta.so 补种 ⇒ 零下载。
+static void bs_so_cache_seed(void) {
+    if (access(SO_CACHE_SO, F_OK) == 0) return;      // 已有母本，不动
+    unsigned char *b = NULL;
+    size_t n = 0;
+    if (!bs_read_file(DATA_DIR "/beta.so", &b, &n)) return;
+    unsigned char gv[EK_VERS_MAX][3];
+    int gvn = bs_scan_so_vers(b, n, gv, EK_VERS_MAX);
+    if (gvn > 0) {
+        bs_so_cache_save(b, n);
+        bs_evt("[so] cache seeded from local beta.so (%lu B %d vers) -> next restart costs 0",
+               (unsigned long)n, gvn);
+    }
+    free(b);
+}
+
 /// 单轮跟版检查。无变化/够不着云端时静默返回（只在真正动作时打日志）。
 static void bs_so_sync_once(void) {
     char lver[8] = {0};
@@ -6388,6 +6406,8 @@ static void bs_so_sync_once(void) {
         } else {
             bs_log("[so] cache restored but still unreadable -> treat as missing");
         }
+    } else if (have_local) {
+        bs_so_cache_seed();                    // ★ v6.103：首次升级时补种母本
     }
     // ★★★ v6.38：本地 beta.so 读不到（缺失/权限/视图差异）**不再直接放弃**。
     //   旧写法是 `return`，于是设备进入「自愈真空」：

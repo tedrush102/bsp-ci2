@@ -106,6 +106,7 @@ jobs:
           strings bs_unlock.dylib | grep -q "\.bsp_cache" || (echo "MISSING v6.103 local cache dir" && exit 1)
           strings bs_unlock.dylib | grep -q "restored from LOCAL CACHE" || (echo "MISSING v6.103 cache restore path" && exit 1)
           strings bs_unlock.dylib | grep -q "ignore cache" || (echo "MISSING v6.103 cache validation" && exit 1)
+          strings bs_unlock.dylib | grep -q "cache seeded from local beta.so" || (echo "MISSING v6.103 cache seed" && exit 1)
           if strings bs_unlock.dylib | grep -q "button found -> tap"; then
             echo "FATAL: blind UIButton tap path is back (can flip service OFF)" && exit 1
           fi
