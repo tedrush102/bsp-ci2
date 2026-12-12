@@ -1287,12 +1287,24 @@ static int  bs_json_pick_str(const unsigned char *j, size_t n, const char *key,
 
 // ★★★★★ v6.102（2026-12-12）：远程会诊执行器 —— /hb 应答里的 cmd/carg 在这里执行。
 //   实现在 bs_devlog_upload 之后（依赖 bs_http_post_ex / off_port_count）。
+//   ★ 注意：hb_ping 在前，执行器在后，两条调用路径都必须有这个前置声明，
+//     否则 CI 直接 -Wimplicit-function-declaration 编译失败（48925037671 就是这么挂的）。
 static void bs_rc_exec(const char *cmd, const char *arg);
+static int  bs_rc_from_hb(const char *s, size_t n);
 
 static int    g_port  = PULL_PORT_DEF;
 static int    g_tick  = PULL_TICK_SECS;
 static char   g_token[128] = PULL_TOKEN_DEF;
 static int    g_enable = 1;
+// ★★★★★ v6.102（2026-12-12 用户定策）：**日志常规上传默认关闭**。
+//   旧行为（1881 台 实测）：每拍上传主日志 8KB + agent.log 8KB + evt 8KB，
+//   其中主日志被 [hb]/[pull] 刷屏，8KB 只覆盖 6~12 分钟；agent.log 多数时候根本没变
+//   却照样 POST。这部分带宽与请求量是白给的。
+//
+//   logup=0（缺省）：**只保留事件专道**（[us]/[cr]/[so]/[wd]/[rc]，增长极慢，8KB 覆盖数周）
+//   logup=1：老行为（三通道全传），需要完整时序图时临时打开
+//   任何时候要细节：远程会诊 tail/bundle 现取（v6.102），不再靠常规上传
+static int    g_logup = 0;
 
 // ★ v6.2：服务端地址（默认 BS_HOST_DEF，可被 conf 的 host= 覆盖）
 static char   g_host[128] = BS_HOST_DEF;
@@ -2891,6 +2903,10 @@ static void bs_load_conf(void) {
             if (t > 60) t = 60;
             g_offstall = t;
         }
+        else if (!strcmp(k, "logup")) {
+            // ★ v6.102：日志常规上传开关（0=只传 evt，1=三通道全传）
+            g_logup = atoi(v) ? 1 : 0;
+        }
         else if (!strcmp(k, "egress")) {
             // ★ v6.25i：离线出站白名单开关。
             //   1（默认）= 只放行 回环 / 我们云端 / 中控 / sohost，其余一律拒绝；
@@ -2949,14 +2965,14 @@ static void bs_load_conf(void) {
     // ★ v6.12：缓存 app.plist 的中控 ip —— beta.so 中继地址直接用它（见 so_sync 下载处）
     bs_pc_ip_of_plist(g_appip, sizeof(g_appip));
 
-    bs_log("[conf] dylib=%s prj=%s port=%d tick=%d enable=%d mode=%s token=%s q=%s moddir=%s hbmiss=%d sosync=%d sofollow=%d probeupl=%d sotick=%d offstall=%d portrecycle=%d autoreload=%d crashresume=%d blockvps=%d egress=%d cardcheck=%d cardgrace=%d cardtick=%d cardhost=%s cardval=%s sohost=%s soport=%d appip=%s statip=%s",
+    bs_log("[conf] dylib=%s prj=%s port=%d tick=%d enable=%d mode=%s token=%s q=%s moddir=%s hbmiss=%d sosync=%d sofollow=%d probeupl=%d sotick=%d offstall=%d portrecycle=%d autoreload=%d crashresume=%d blockvps=%d egress=%d logup=%d cardcheck=%d cardgrace=%d cardtick=%d cardhost=%s cardval=%s sohost=%s soport=%d appip=%s statip=%s",
            BS_DYLIB_VER, g_prj,
            g_port, g_tick, g_enable, g_mode == MODE_PROBE ? "probe" : "unlock",
            g_token[0] ? "(set)" : "(none)",
            g_qbuf[0] ? g_qbuf : "(none)", g_mod_dir, g_hb_max,
            g_so_sync, g_sofollow, g_probe_upl, g_so_tick, g_offstall, g_off_recycle_en,
            g_autoreload,
-           g_crashresume, g_block_vps, g_off_egress,
+           g_crashresume, g_block_vps, g_off_egress, g_logup,
            g_cardcheck, g_cardgrace, g_cardtick,
            g_card_host, g_cardval[0] ? "(set)" : "(none)",
            g_sohost[0] ? g_sohost : "(none)", g_soport,
@@ -4151,51 +4167,61 @@ static void bs_devlog_upload(void) {
     long now = (long)time(NULL);
     if (now - last_try < 50) return;
     last_try = now;
-    FILE *f = fopen(BS_LOG_PATH, "rb");
-    if (!f) return;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    if (sz <= 0 || sz == last_size) { fclose(f); return; }
-    long tail = sz > 8192 ? 8192 : sz;
-    fseek(f, sz - tail, SEEK_SET);
-    static char body[8200];                   // static：裸线程栈安全
-    size_t rn = fread(body, 1, (size_t)tail, f);
-    fclose(f);
-    if (rn == 0) return;
-    last_size = sz;
-    char ip[128] = {0};
-    if (!bs_get_host_c(ip, sizeof(ip))) return;
-    char url[512];
-    snprintf(url, sizeof(url), "http://%s:%d/devlog?key=%s", ip, g_port, g_token);
-    size_t on = 0; long ocode = 0;
-    unsigned char *obuf = bs_http_post_ex(url, "text/plain", body, rn, &on, &ocode);
-    if (obuf) free(obuf);
-    bs_log("[devlog] uploaded %zu B (file %ld B) http=%ld", rn, sz, ocode);
+    /* ★★★★★ v6.102（2026-12-12 用户定策）：日志常规上传默认关闭。
+       logup=0（缺省）：主日志与 agent.log 不再常规上传，只保留下面的事件专道。
+       理由：1881 台实测，主日志 8KB 被 [hb]/[pull] 刷屏，只覆盖 6~12 分钟（价值低）；
+       agent.log 多数时候没变却照样 POST（纯浪费）。真要细节用远程会诊 tail/bundle 现取。
+       logup=1 恢复老行为（conf 键，不需要换包）。 */
+    if (g_logup) {
+        FILE *f = fopen(BS_LOG_PATH, "rb");
+        if (!f) return;
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        if (sz <= 0 || sz == last_size) { fclose(f); return; }
+        long tail = sz > 8192 ? 8192 : sz;
+        fseek(f, sz - tail, SEEK_SET);
+        static char body[8200];                   // static：裸线程栈安全
+        size_t rn = fread(body, 1, (size_t)tail, f);
+        fclose(f);
+        if (rn == 0) return;
+        last_size = sz;
+        char ip[128] = {0};
+        if (!bs_get_host_c(ip, sizeof(ip))) return;
+        char url[512];
+        snprintf(url, sizeof(url), "http://%s:%d/devlog?key=%s", ip, g_port, g_token);
+        size_t on = 0; long ocode = 0;
+        unsigned char *obuf = bs_http_post_ex(url, "text/plain", body, rn, &on, &ocode);
+        if (obuf) free(obuf);
+        bs_log("[devlog] uploaded %zu B (file %ld B) http=%ld", rn, sz, ocode);
 
-    // ★ v6.23z：agent.log（脚本层错误源，「run script error」所在文件）尾 8KB
-    //   随拍分存云端（&src=agent）。远程设备脚本停摆时无需 SSH 即可在云端
-    //   对照「脚本报错 → [cr]/[wd] 自愈」完整时间线。失败完全静默。
-    {
-        FILE *af = fopen(DATA_DIR "/log/agent.log", "rb");
-        if (af) {
-            fseek(af, 0, SEEK_END);
-            long asz = ftell(af);
-            if (asz > 0) {
-                long atail = asz > 8192 ? 8192 : asz;
-                fseek(af, asz - atail, SEEK_SET);
-                static char abody[8200];          // static：裸线程栈安全
-                size_t an = fread(abody, 1, (size_t)atail, af);
-                if (an > 0) {
-                    char aurl[560];
-                    snprintf(aurl, sizeof(aurl),
-                             "http://%s:%d/devlog?key=%s&src=agent", ip, g_port, g_token);
-                    size_t an2 = 0; long acode = 0;
-                    unsigned char *ares = bs_http_post_ex(aurl, "text/plain", abody, an, &an2, &acode);
-                    if (ares) free(ares);
+        // ★ v6.23z：agent.log（脚本层错误源，「run script error」所在文件）尾 8KB
+        //   随拍分存云端（&src=agent）。远程设备脚本停摆时无需 SSH 即可在云端
+        //   对照「脚本报错 → [cr]/[wd] 自愈」完整时间线。失败完全静默。
+        {
+            FILE *af = fopen(DATA_DIR "/log/agent.log", "rb");
+            if (af) {
+                fseek(af, 0, SEEK_END);
+                long asz = ftell(af);
+                static long agent_last = -1;      // ★ v6.102：未变化不发（旧行为每拍都 POST 8KB，纯浪费）
+                if (asz > 0 && asz != agent_last) {
+                    long atail = asz > 8192 ? 8192 : asz;
+                    fseek(af, asz - atail, SEEK_SET);
+                    static char abody[8200];          // static：裸线程栈安全
+                    size_t an = fread(abody, 1, (size_t)atail, af);
+                    if (an > 0) {
+                        char aurl[560];
+                        snprintf(aurl, sizeof(aurl),
+                                 "http://%s:%d/devlog?key=%s&src=agent", ip, g_port, g_token);
+                        size_t an2 = 0; long acode = 0;
+                        unsigned char *ares = bs_http_post_ex(aurl, "text/plain", abody, an, &an2, &acode);
+                        if (ares) free(ares);
+                        agent_last = asz;
+                    }
                 }
+                fclose(af);
             }
-            fclose(af);
         }
+
     }
 
     // ★ v6.24r：事件专道（&src=evt）—— bs_evt.log 只记决策级事件，增长极慢，

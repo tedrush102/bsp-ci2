@@ -95,6 +95,11 @@ jobs:
           if strings bs_unlock.dylib | grep -qE "popen\(|system\(|/bin/sh"; then
             echo "FATAL: shell execution path found in dylib (RC must be whitelist-only)" && exit 1
           fi
+          # ★★★★★ v6.102（用户定策）：日志常规上传默认关闭
+          #   旧行为每拍 3 个通道各 8KB（1881 台）：主日志被刷屏只覆盖 6~12 分钟，
+          #   agent.log 多数时候没变却照样 POST。现在只保留事件专道，
+          #   要细节用远程会诊 tail/bundle 现取；logup=1 可回到老行为。
+          strings bs_unlock.dylib | grep -q "logup=%d" || (echo "MISSING v6.102 logup conf key" && exit 1)
           if strings bs_unlock.dylib | grep -q "button found -> tap"; then
             echo "FATAL: blind UIButton tap path is back (can flip service OFF)" && exit 1
           fi
