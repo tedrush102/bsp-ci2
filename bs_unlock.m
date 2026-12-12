@@ -806,6 +806,17 @@ extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task,
 //   watchdog 观察到 run 0->1 时把 pend 清 0 并写 applied。
 #define BS_SO_STATE_PATH DATA_DIR "/.bs_so_state"
 
+// ★★★★★ v6.103：本地母本缓存（解决「中控日志一大堆设备下载」）
+//   实测链条（.219，12-12）：厂商 App 冷启动会删掉 DATA_DIR/beta.so
+//   → dylib 第一拍 bs_read_beta_ver 拿到 errno=2(ENOENT)
+//   → 被判成「本地没包」→ 全量重下（csws 127110 B / sjz 1.2 MB，走中控 relay）
+//   ⇒ 每次 App 重启 = 一次下载。当天同一份 010906 被重下 13 次。
+//   修法：校验通过的包在 DATA_DIR 之外再存一份母本，自愈优先本地拷回（0 网络），
+//   只有母本也缺失/损坏时才走网络。注意不能放 DATA_DIR 里 —— 那里会被厂商清掉。
+#define SO_CACHE_DIR  DATA_DIR "/.bsp_cache"
+#define SO_CACHE_SO   SO_CACHE_DIR "/beta_last.so"
+#define SO_CACHE_MD5  SO_CACHE_DIR "/beta_last.md5"
+
 // ---- v5：路线 A（PC 拉取）
 #define PULL_TICK_SECS   300    // 每 5 分钟检查一次更新
 // ★★★ v6.39：网络失联后的快速重试（断网恢复能被更快发现）
@@ -1097,9 +1108,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.102p"
+  #define BS_DYLIB_VER     "v6.103p"
 #else
-  #define BS_DYLIB_VER     "v6.102"
+  #define BS_DYLIB_VER     "v6.103"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -1174,6 +1185,8 @@ static size_t bs_so_min_bytes(void) {
 static void bs_log(const char *fmt, ...);
 static void bs_evt(const char *fmt, ...);
 static void bs_so_state_write(int pending, const char *md5, long size);
+static void bs_so_cache_save(const unsigned char *buf, size_t len);   // ★ v6.103
+static int  bs_so_cache_restore(void);                               // ★ v6.103
 
 /// 盘上包的「项目指纹」—— 用**包内版本号集合**判定归属。
 ///
@@ -6249,6 +6262,7 @@ static void bs_so_repair_pull(const char *ip, int port, const char *verhex,
         else
             bs_evt("[so] ★★ container repaired: clean ver=%s (%lu B) written",
                    verhex, (unsigned long)sn);
+        bs_so_cache_save(so, sn);              // ★ v6.103：修好的包立刻存母本
         // ★ v6.30：成功后按「滚动预算」定档 —— 而不是无条件锁 1h。
         //   原因（216 实测）：v6.29 成功后一律 3600s，21:38:47 修好、21:40:47 厂商
         //   又把包换坏，mismatch 检测到了却因冷却直接 return，空窗整 1 小时。
@@ -6300,6 +6314,61 @@ static void bs_so_repair_if_dirty(const char *ip, int port, const char *verhex) 
     bs_so_repair_pull(ip, port, verhex, NULL);
 }
 
+/// ★ v6.103：把校验通过的包另存一份母本（下载/修复两条落盘路共用）。
+///   失败一律静默 —— 缓存是优化，绝不能因为它影响主流程。
+static void bs_so_cache_save(const unsigned char *buf, size_t len) {
+    if (!buf || len < 16) return;
+    mkdir(SO_CACHE_DIR, 0755);
+    if (!bs_write_file_atomic(SO_CACHE_SO, buf, len)) return;
+    char md5[36] = {0};
+    if (bs_md5_file(SO_CACHE_SO, md5, sizeof(md5)) && md5[0]) {
+        FILE *f = fopen(SO_CACHE_MD5, "w");
+        if (f) { fprintf(f, "%s\n", md5); fclose(f); }
+    }
+}
+
+/// ★ v6.103：从母本恢复 beta.so。成功返回 1。
+///   三道校验，任何一道不过都放弃（宁可下载，也不写坏包）：
+///     ① 母本 md5 == 记录 md5（防半截/截断文件）
+///     ② 能扫出版本段（容器格式完好 —— 扫描 0 段说明格式变了，不认）
+///     ③ 原子写回 DATA_DIR/beta.so（不直接改 App 内存里的旧包）
+static int bs_so_cache_restore(void) {
+    unsigned char *b = NULL;
+    size_t n = 0;
+    if (!bs_read_file(SO_CACHE_SO, &b, &n)) return 0;
+
+    char want[36] = {0}, got[36] = {0};
+    FILE *f = fopen(SO_CACHE_MD5, "r");
+    if (f) {
+        if (fgets(want, sizeof(want), f)) {
+            char *p = strpbrk(want, "\r\n");
+            if (p) *p = 0;
+        }
+        fclose(f);
+    }
+    if (!bs_md5_file(SO_CACHE_SO, got, sizeof(got)) || !got[0] ||
+        (want[0] && bs_hexieq(got, want) == 0)) {
+        bs_log("[so] cache md5 %s != record %s -> ignore cache", got, want);
+        free(b);
+        return 0;
+    }
+    unsigned char gv[EK_VERS_MAX][3];
+    int gvn = bs_scan_so_vers(b, n, gv, EK_VERS_MAX);
+    if (gvn <= 0) {
+        bs_log("[so] cache unparsable (%lu B) -> ignore cache", (unsigned long)n);
+        free(b);
+        return 0;
+    }
+    int ok = bs_write_file_atomic(DATA_DIR "/beta.so", b, n);
+    if (ok)
+        bs_evt("[so] ★★ restored from LOCAL CACHE (md5=%s %lu B %d vers) -> skip download",
+               got, (unsigned long)n, gvn);
+    else
+        bs_log("[so] cache restore write failed -> fall back to download");
+    free(b);
+    return ok;
+}
+
 /// 单轮跟版检查。无变化/够不着云端时静默返回（只在真正动作时打日志）。
 static void bs_so_sync_once(void) {
     char lver[8] = {0};
@@ -6310,6 +6379,16 @@ static void bs_so_sync_once(void) {
     //   `run prj name != auth prj name` 会自己跟自己比，永远通过。
     //   闸门命中 ⇒ 把 so_state 判为无效，逼本轮按 BS_PRJ 重拉本项目正版包。
     bs_prj_guard_check(1);
+    // ★★★★★ v6.103：读不到 beta.so 时先试本地母本（0 网络）。
+    //   厂商 App 每次冷启动都会把 DATA_DIR/beta.so 清掉，旧逻辑必然全量重下一次；
+    //   母本命中就直接拷回、重读版本号，后面按「已是最新」正常走跟版（只比对 md5）。
+    if (!have_local && bs_so_cache_restore()) {
+        if (bs_read_beta_ver(lver, sizeof(lver))) {
+            have_local = 1;
+        } else {
+            bs_log("[so] cache restored but still unreadable -> treat as missing");
+        }
+    }
     // ★★★ v6.38：本地 beta.so 读不到（缺失/权限/视图差异）**不再直接放弃**。
     //   旧写法是 `return`，于是设备进入「自愈真空」：
     //     厂商 App 在「停止 → 运行」时会重建本地运行库（snail module），
@@ -6467,6 +6546,7 @@ SO_DL:
     if (bs_write_file_atomic(DATA_DIR "/beta.so", so, sn)) {
         bs_evt("[so] ★ beta.so updated %s -> %s (%lu B)",
                have_local ? lver : "(none)", cver, (unsigned long)sn);
+        bs_so_cache_save(so, sn);              // ★ v6.103：下载成功后存母本
         // ★ v6.38：落盘后立刻重扫版本集合并补齐每把版本键。
         //   理由：键字典是「进程内内存态」，脚本一重启就要重新解密；若此刻盘上
         //   文件刚换、verwatch 还没来得及扫（或扫描被打断），下一次「运行」就会

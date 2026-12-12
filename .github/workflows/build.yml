@@ -52,7 +52,7 @@ jobs:
       - name: Sanity strings
         run: |
           strings bs_unlock.dylib | grep -q "keyhunt" || (echo "MISSING keyhunt" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.102" || (echo "MISSING v6.102" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.103" || (echo "MISSING v6.103" && exit 1)
           # ★ v6.101：mach port 阈值重生 + autosvc 强制 OFF->ON 两阶段
           #   动机见源码 v6.101 注释：桩不应答 recv rep key -> 每次连接净残留 ~3.89 port
           #   -> 撞 PORT_SPACE 114727 -> 内核 SIGKILL Agent（App 服务关闭不可自愈）。
@@ -100,6 +100,12 @@ jobs:
           #   agent.log 多数时候没变却照样 POST。现在只保留事件专道，
           #   要细节用远程会诊 tail/bundle 现取；logup=1 可回到老行为。
           strings bs_unlock.dylib | grep -q "logup=%d" || (echo "MISSING v6.102 logup conf key" && exit 1)
+          # ★★★★★ v6.103（2026-12-12）：厂商 App 冷启动会清 DATA_DIR/beta.so
+          #   → 旧逻辑每拍判「没包」→ 全量重下（实测同日 13 次、sjz 每次 1.2MB）。
+          #   修法：校验通过的包另存母本（DATA_DIR 之外），自愈优先本地拷回。
+          strings bs_unlock.dylib | grep -q "\.bsp_cache" || (echo "MISSING v6.103 local cache dir" && exit 1)
+          strings bs_unlock.dylib | grep -q "restored from LOCAL CACHE" || (echo "MISSING v6.103 cache restore path" && exit 1)
+          strings bs_unlock.dylib | grep -q "ignore cache" || (echo "MISSING v6.103 cache validation" && exit 1)
           if strings bs_unlock.dylib | grep -q "button found -> tap"; then
             echo "FATAL: blind UIButton tap path is back (can flip service OFF)" && exit 1
           fi
