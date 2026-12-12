@@ -869,6 +869,25 @@ extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task,
 //   ★ 切换项目时必须清密钥缓存并强制跟版，否则会拿旧项目的包/键跑新项目。
 static char g_prj[40] = "sjz";      // 当前生效的脚本项目名
 static char g_prj_hb[40] = {0};     // /hb 最近一次下发的项目名（用于变化检测）
+
+/// ★★★★★ v6.105：按当前项目取「脚本日志」路径。
+///   csws 项目的脚本日志是 csws.log，历史代码却处处硬编码 sjz.log ——
+///   在 csws 设备上 sjz.log 停在换项目那天（bddc77ef 现场停 17.9 天），于是：
+///     ① pend 永远清不掉：`age <= US_STOP_FRESH` 恒不成立 → applied 卡在 11-24，
+///        远程看到 pend=1 会误判「新包没生效、还得再点一次运行」；
+///     ② [fg] 双条件里的「停摆」恒成立，只要旧日志尾部残留 game-not-front 就每
+///        FG_MIN 盲 uiopen 一次（12-12 23:14:55 实证 sjz stale 1511765s）；
+///     ③ 武装判据 / 停止分类的新鲜度证据全部失效。
+///   顺序：<DATA_DIR>/log/<prj>.log 存在就用它，否则回落 sjz.log（老项目行为不变）。
+static const char *bs_prj_log_path(void) {
+    static char p[300];
+    if (g_prj[0]) {
+        snprintf(p, sizeof(p), "%s/log/%s.log", DATA_DIR, g_prj);
+        if (access(p, F_OK) == 0) return p;
+    }
+    snprintf(p, sizeof(p), "%s/log/sjz.log", DATA_DIR);
+    return p;
+}
 // ★ v6.64：/hb 下发的本项目最新包版本（prj_ver，如 "030107" → 0x030107）。
 //   0 = 云端没下发 ⇒ 项目闸门退回保守规则。见 bs_prj_guard_check()。
 static unsigned g_prj_ver_lo = 0;
@@ -1116,9 +1135,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.104p"
+  #define BS_DYLIB_VER     "v6.105p"
 #else
-  #define BS_DYLIB_VER     "v6.104"
+  #define BS_DYLIB_VER     "v6.105"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -7901,7 +7920,9 @@ static int ar_fail_class(char *out, size_t on, long sjz_from, long ag_from) {
     };
     int i;
     for (i = 0; i < (int)(sizeof(T) / sizeof(T[0])); i++) {
-        if (bs_count_from(DATA_DIR "/log/sjz.log",   sjz_from, T[i].k) > 0 ||
+        // ★ v6.105：基线 sjz_from 现在按项目日志取（调用点 ar_sjz_mark 同源），
+        //   这里必须同步用 bs_prj_log_path()，否则 csws 上扫的是一个 17 天没动过的文件。
+        if (bs_count_from(bs_prj_log_path(),         sjz_from, T[i].k) > 0 ||
             bs_count_from(DATA_DIR "/log/agent.log", ag_from,  T[i].k) > 0) {
             snprintf(out, on, "%s", T[i].n);
             return T[i].c;
@@ -7941,6 +7962,11 @@ static void *bs_watchdog(void *arg) {
     //   把整个 onion 字典**换新对象**（实测 str x0,[x9] 整体替换），换掉后旧判断
     //   永远不会重灌 → 后加的模块进不去。改为按「字典对象指针」变化重灌。
     void *last_dict = NULL;
+    // ★★★★★ v6.105：last_dict 只在**进程重启**（镜像基址 base 变化）时才作废。
+    //   动机见下方 st==0 分支的长注释：脚本崩溃重启（st 变化）不该重灌模块，
+    //   否则注入会撞进厂商 load script，引发 func-nil 死循环。
+    //   这里用 base 当「进程代号」—— 同进程内 base 恒定，App/Agent 重启才会变。
+    uintptr_t last_base = 0;
     // ★ v6：记录上一轮脚本运行态，用于「脚本一停 → 立刻抹模块」
     uint8_t last_run = 0;
     int     saw_run  = 0;
@@ -8060,7 +8086,7 @@ static void *bs_watchdog(void *arg) {
         //   校验，装完包/重启后会误把「残留」当成新授权，用户点过停止也照样被拉起。
         //   路径②（agent.log 尾部是 begin run script）在下面 60s 扫描块里补。
         if (run && !last_run && !ar.armed) {
-            long a_sja = bs_file_age(DATA_DIR "/log/sjz.log");
+            long a_sja = bs_file_age(bs_prj_log_path());   // ★ v6.105 按项目取日志
             // ★★★ v6.32：补上「agent.log 说最后一条是 run」这条独立证据。
             //   旧判据只看 sjz.log 新鲜度，脚本挂机无输出时它可能几十分钟不写，
             //   中控刚点的运行就会被判成「冷启残留」而不武装 → 自动恢复整段失效。
@@ -8086,7 +8112,7 @@ static void *bs_watchdog(void *arg) {
         //   pend=1 期间远程就知道「还得再点一次运行」，不用靠猜。
         if (run && saw_run) {
             // 用 sjz.log 新鲜度排除「App 冷启后 run 标志残留为 1」的假运行（10-19 08:07 实锤）
-            long sja = bs_file_age(DATA_DIR "/log/sjz.log");
+            long sja = bs_file_age(bs_prj_log_path());   // ★ v6.105 按项目取日志
             int pend = -1;
             char smd5[40] = {0};
             long ssz = 0;
@@ -8114,7 +8140,7 @@ static void *bs_watchdog(void *arg) {
             //   App 冷启时厂商 run 标志会残留为 1、初始化后掉 0（10-19 08:07 .216 实锤），
             //   那一下也构成 1->0，但 sjz.log 早已停摆 → 不是用户停止，不许落闸门（否则
             //   装完包/重启 App 后兜底永远不拉起，设备静默躺平）。
-            long sa = bs_file_age(DATA_DIR "/log/sjz.log");
+            long sa = bs_file_age(bs_prj_log_path());   // ★ v6.105 按项目取日志
             time_t nwk = time(NULL);
             // ★★★ v6.32：stop 来源的**第一证据必须是 agent.log**，不许只靠 sjz.log 的 mtime。
             //   216 实证（2026-10-22 14:58）：脚本 12:13 起跑、14:07:51 后挂机无输出
@@ -8243,7 +8269,7 @@ static void *bs_watchdog(void *arg) {
             int cr_hit = 0, cr_src = -1;
             int cr_loadfail = 0;   // ★ v6.24c：本次命中是否属「加载期失败」类
             int cri;
-            for (cri = 0; cri < 2; cri++) {
+            for (cri = 0; cri < 3; cri++) {   // ★ v6.105 上界 2→3，否则 <prj>.log 永远扫不到
                 struct stat ags;
                 if (stat(cr_paths[cri], &ags) == 0) {
                     long sz = (long)ags.st_size;
@@ -8331,7 +8357,7 @@ static void *bs_watchdog(void *arg) {
                 if (nowt - cr_log >= 60) {
                     cr_log = nowt;
                     bs_evt("[cr] crash detected (%s%s) -> hand to [ar] (armed=%d)",
-                           cr_src == 0 ? "agent.log" : "sjz.log",
+                           cr_src == 0 ? "agent.log" : (cr_src == 1 ? "sjz.log" : "prj.log"),   // ★ v6.105
                            cr_loadfail ? " loadfail" : "", ar.armed);
                 }
             }
@@ -8419,8 +8445,7 @@ static void *bs_watchdog(void *arg) {
                 //   就是停了，只等人点「运行」）。本扫描仅保留两件事：
                 //   ① 用户停止证据清理；② 5 分钟一条诊断快照（纯观察，远程定位卡点用）。
                 long sjz_age = -1;
-                char sp[300];
-                snprintf(sp, sizeof(sp), "%s/log/sjz.log", DATA_DIR);
+                const char *sp = bs_prj_log_path();   // ★ v6.105 按项目取日志
                 struct stat ssb;
                 if (stat(sp, &ssb) == 0) sjz_age = (long)(nowt4 - (time_t)ssb.st_mtime);
                 // ★★★ v6.34：用户停止判定统一走 bs_ar_stop_kind —— 与 1->0 判定**同一把尺**。
@@ -8625,7 +8650,7 @@ static void *bs_watchdog(void *arg) {
         }
         if (g_mode == MODE_UNLOCK && ar_enter && g_crashresume) {
             time_t nowa  = time(NULL);
-            long   a_sja = bs_file_age(DATA_DIR "/log/sjz.log");
+            long   a_sja = bs_file_age(bs_prj_log_path());   // ★ v6.105 按项目取日志
 
             // --- 跑稳计数：拉起/手动跑起来后连续 st!=0 && run=1 满 AR_OK_STABLE 才算真恢复 ---
             if (run && st != 0) {
@@ -8658,7 +8683,7 @@ static void *bs_watchdog(void *arg) {
                     ar.vfy = 0;
                     char sig[24];
                     int  cls = ar_fail_class(sig, sizeof(sig), ar_sjz_mark, ar_ag_mark);
-                    long dsz = ar_sjz_mark >= 0 ? bs_file_size(DATA_DIR "/log/sjz.log")   - ar_sjz_mark : -1;
+                    long dsz = ar_sjz_mark >= 0 ? bs_file_size(bs_prj_log_path())   - ar_sjz_mark : -1;   // ★ v6.105
                     long dga = ar_ag_mark  >= 0 ? bs_file_size(DATA_DIR "/log/agent.log") - ar_ag_mark  : -1;
                     bs_evt("[ar] ★ resume#%d NOT started in %ds (sig=%s cls=%d sjz+%ldB agent+%ldB)",
                            ar.att, AR_VERIFY_SECS, sig, cls, dsz, dga);
@@ -8693,7 +8718,7 @@ static void *bs_watchdog(void *arg) {
                         }
                     }
                     // 分类基线推到当前末尾：下一次判定只看再往后的新增字节
-                    ar_sjz_mark = bs_file_size(DATA_DIR "/log/sjz.log");
+                    ar_sjz_mark = bs_file_size(bs_prj_log_path());   // ★ v6.105
                     ar_ag_mark  = bs_file_size(DATA_DIR "/log/agent.log");
                 }
             }
@@ -8952,7 +8977,7 @@ static void *bs_watchdog(void *arg) {
                 // ★★★ v6.31：开回执窗口 + 记分类基线（分类只看本次 resume 之后新增的日志字节）
                 ar.vfy = nowa + AR_VERIFY_SECS;
                 ar.up  = 0;
-                ar_sjz_mark = bs_file_size(DATA_DIR "/log/sjz.log");
+                ar_sjz_mark = bs_file_size(bs_prj_log_path());   // ★ v6.105
                 ar_ag_mark  = bs_file_size(DATA_DIR "/log/agent.log");
                 int nxt;
                 if (is_fn) {
@@ -9099,14 +9124,13 @@ static void *bs_watchdog(void *arg) {
         if (g_mode == MODE_UNLOCK && run && saw_run) {
             time_t nowt3 = time(NULL);
             if (nowt3 - fg_last >= FG_MIN) {
-                char sp[300];
-                snprintf(sp, sizeof(sp), "%s/log/sjz.log", DATA_DIR);
+                const char *sp = bs_prj_log_path();   // ★ v6.105 按项目取日志
                 struct stat sb2;
                 if (stat(sp, &sb2) == 0
                     && nowt3 - (time_t)sb2.st_mtime >= FG_STALE_SECS
                     && bs_tail_count(sp, 1024, "game is not front app") > 0) {
                     fg_last = nowt3;
-                    bs_log("[fg] sjz stale %ds + game-not-front signature -> uiopen %s",
+                    bs_log("[fg] prj log stale %ds + game-not-front signature -> uiopen %s",
                            (int)(nowt3 - (time_t)sb2.st_mtime), FG_GAME_BID);
                     char *uo[] = { (char *)"/usr/bin/uiopen", (char *)"--bundleid",
                                    (char *)FG_GAME_BID, NULL };
@@ -9195,6 +9219,12 @@ static void *bs_watchdog(void *arg) {
         //     这也正是 v6.73 想做的"重灌救活"，实际上是**它自己在制造问题**。
         if (st != 0) {
             void *dict = *(void **)(base + OFF_ONION_DICT);
+            // ★ v6.105：进程重启（base 变）⇒ 上次的 dict 指针必然失效，先丢弃。
+            if (last_base != base) {
+                last_base = base;
+                last_dict = NULL;
+                bs_log("[wd] process base changed (%p) -> drop dict cache", (void *)base);
+            }
             // ★ v6.78 兜底：字典没换但**里面是空的**（App 首启 / 曾被清空）也要灌。
             //   否则只认 dict 变化会导致"从来不注入"的极端情况。
             int dict_empty = 0;
@@ -9222,8 +9252,31 @@ static void *bs_watchdog(void *arg) {
                 continue;               // 本轮不参与僵死判定
             }
         } else {
+            // ★★★★★ v6.105（2026-12-12，bddc77ef csws 现场实证）：
+            //   **绝对不能在这里清 last_dict**。
+            //
+            //   现场（22:44~22:56，csws/010906-fix13）：
+            //     [statehook] #17 st=0                        ← 脚本崩了，st 归 0
+            //     [ar] RUNNING observed (st=0x52ec52ba0 run=1) ← 2 秒后重开
+            //     [wd] state change st=0x52ec52ba0 dict=0x52e8894b0 (empty=0) -> inject
+            //     [mod] done n=5 dict=0x52e8894b0             ← 又重灌一遍
+            //   dict 地址与上次**完全相同**、count 也不为 0，按 v6.78 的判据本不该注入；
+            //   之所以注入了，就因为 st==0 那一刻把 last_dict 抹成 NULL，
+            //   下一轮 `dict != NULL` 恒成立 ⇒ **每次崩溃重启都重灌**。
+            //
+            //   而重灌正好落在厂商 `begin load script` 进行中（st 在 load 开始时出现），
+            //   ⇒ 模块字典在 load 中途被替换 ⇒ 脚本拿到的模块状态不一致 ⇒
+            //   `wait_call_func` 的 func 为 nil ⇒
+            //   `run script error:...attempt to call local 'func' (a nil value)` ⇒
+            //   厂商 `agent stop script`（[us] sk=4）⇒ [ar] 拉起 ⇒ 又重灌 ⇒ 死循环。
+            //   22:47/22:48/22:51/22:52/22:56 连续 6 次，第 7 次才靠运气收敛。
+            //
+            //   `st` 是脚本运行容器（每次 run 都是新地址），`dict` 是 App 级模块字典：
+            //   脚本停止不会让字典消失，所以 st 归 0 时字典**仍然有效**，没有任何理由丢缓存。
+            //   App 重启/厂商重灌字典时，dict 地址会变（或 count==0），下面的
+            //   `dict != last_dict || dict_empty` 照样能兜住，不会漏灌。
             last_state = (uint64_t)-1;
-            last_dict  = NULL;
+            // ★ 保留 last_dict —— 见上方 v6.105 事故说明，别再加回来
         }
 
         // --- ★★★ v6.36：模块盘面同步（「注入之后」盘上才补回模块的场合） ---
