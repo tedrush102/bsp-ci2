@@ -813,7 +813,7 @@ extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task,
 //   ⇒ 每次 App 重启 = 一次下载。当天同一份 010906 被重下 13 次。
 //   修法：校验通过的包在 DATA_DIR 之外再存一份母本，自愈优先本地拷回（0 网络），
 //   只有母本也缺失/损坏时才走网络。注意不能放 DATA_DIR 里 —— 那里会被厂商清掉。
-#define SO_CACHE_DIR  DATA_DIR "/.bsp_cache"
+#define SO_CACHE_DIR  "/var/mobile/Media/.bsp_cache"
 #define SO_CACHE_SO   SO_CACHE_DIR "/beta_last.so"
 #define SO_CACHE_MD5  SO_CACHE_DIR "/beta_last.md5"
 
