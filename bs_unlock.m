@@ -9782,6 +9782,7 @@ static int  g_as_saw_alive     = 0;    // 本 App 生命周期内见过 Agent �
 static long g_as_last_panic_ts = 0;    // 上次尝试上报的时间（防抖 180s）
 
 static int  bs_conf_str_key(const char *want, char *out, size_t cap);   // v6.101f（实现见 bs_conf_int_key 旁）
+static int  bs_conf_int_key(const char *want, int dflt);               // v6.101e（实现见下）
 static int  bs_spawn_agent(pid_t *out);                                // v6.101d（实现见下方）
 static int  g_as_respawn_n = 0;      // v6.101h：本 App 生命周期内「死后自动复活」次数
 static int  g_as_respawn_en = -1;    // v6.101h：conf `agentrespawn`（缺省 1），-1=未读
