@@ -814,8 +814,16 @@ extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task,
 //   修法：校验通过的包在 DATA_DIR 之外再存一份母本，自愈优先本地拷回（0 网络），
 //   只有母本也缺失/损坏时才走网络。注意不能放 DATA_DIR 里 —— 那里会被厂商清掉。
 #define SO_CACHE_DIR  "/var/mobile/Media/.bsp_cache"
-#define SO_CACHE_SO   SO_CACHE_DIR "/beta_last.so"
-#define SO_CACHE_MD5  SO_CACHE_DIR "/beta_last.md5"
+// ★★★★★ v6.104：母本**按项目分文件**（beta_last_<prj>.so/.md5）。
+//   原写法是设备级共享一个 beta_last.so，两个隐患（12-12 复查发现）：
+//     ① 跨项目污染：同机把卡密从 sjz 换成 csws（或反之）时，restore 会把
+//        另一个项目的包写回 DATA_DIR。虽然下一轮 /ver 的版本/md5 比对会矫正，
+//        但 6400 行的 bs_prj_guard_check() 是在 restore **之前**跑的，恢复后
+//        不再重验项目；若这一轮 /ver 恰好拿不到（中控没开/relay 冷）就直接
+//        return —— 设备会带着错项目的包跑到下一轮。
+//     ② sjz 1.2MB 的母本会被 csws 127KB 的覆盖，反之亦然，谁都留不住。
+//   修法：文件名带项目名，restore 只能捞回本项目自己的包 ⇒ 两个隐患同时消失。
+//   旧的无项目名 beta_last.so/.md5 升级后自然成为孤儿（1.2MB，不影响功能）。
 
 // ---- v5：路线 A（PC 拉取）
 #define PULL_TICK_SECS   300    // 每 5 分钟检查一次更新
@@ -1108,9 +1116,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.103p"
+  #define BS_DYLIB_VER     "v6.104p"
 #else
-  #define BS_DYLIB_VER     "v6.103"
+  #define BS_DYLIB_VER     "v6.104"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -6314,15 +6322,25 @@ static void bs_so_repair_if_dirty(const char *ip, int port, const char *verhex) 
     bs_so_repair_pull(ip, port, verhex, NULL);
 }
 
+/// ★ v6.104：按当前项目（g_prj）拼母本路径。g_prj 由 bs_load_conf 早期赋值，
+///   这里再兜一层默认值（极早期/conf 缺失时与 BS_PRJ 默认保持一致的 sjz）。
+static void bs_so_cache_path(char *so, size_t nso, char *md5, size_t nmd5) {
+    const char *prj = g_prj[0] ? g_prj : "sjz";
+    snprintf(so,  nso,  SO_CACHE_DIR "/beta_last_%s.so",  prj);
+    snprintf(md5, nmd5, SO_CACHE_DIR "/beta_last_%s.md5", prj);
+}
+
 /// ★ v6.103：把校验通过的包另存一份母本（下载/修复两条落盘路共用）。
 ///   失败一律静默 —— 缓存是优化，绝不能因为它影响主流程。
 static void bs_so_cache_save(const unsigned char *buf, size_t len) {
     if (!buf || len < 16) return;
+    char cso[128] = {0}, cmd5[128] = {0};
+    bs_so_cache_path(cso, sizeof(cso), cmd5, sizeof(cmd5));
     mkdir(SO_CACHE_DIR, 0755);
-    if (!bs_write_file_atomic(SO_CACHE_SO, buf, len)) return;
+    if (!bs_write_file_atomic(cso, buf, len)) return;
     char md5[36] = {0};
-    if (bs_md5_file(SO_CACHE_SO, md5, sizeof(md5)) && md5[0]) {
-        FILE *f = fopen(SO_CACHE_MD5, "w");
+    if (bs_md5_file(cso, md5, sizeof(md5)) && md5[0]) {
+        FILE *f = fopen(cmd5, "w");
         if (f) { fprintf(f, "%s\n", md5); fclose(f); }
     }
 }
@@ -6332,13 +6350,16 @@ static void bs_so_cache_save(const unsigned char *buf, size_t len) {
 ///     ① 母本 md5 == 记录 md5（防半截/截断文件）
 ///     ② 能扫出版本段（容器格式完好 —— 扫描 0 段说明格式变了，不认）
 ///     ③ 原子写回 DATA_DIR/beta.so（不直接改 App 内存里的旧包）
+///   ★ v6.104：只认本项目文件 —— 跨项目污染在路径层面已被切断。
 static int bs_so_cache_restore(void) {
+    char cso[128] = {0}, cmd5[128] = {0};
+    bs_so_cache_path(cso, sizeof(cso), cmd5, sizeof(cmd5));
     unsigned char *b = NULL;
     size_t n = 0;
-    if (!bs_read_file(SO_CACHE_SO, &b, &n)) return 0;
+    if (!bs_read_file(cso, &b, &n)) return 0;
 
     char want[36] = {0}, got[36] = {0};
-    FILE *f = fopen(SO_CACHE_MD5, "r");
+    FILE *f = fopen(cmd5, "r");
     if (f) {
         if (fgets(want, sizeof(want), f)) {
             char *p = strpbrk(want, "\r\n");
@@ -6347,7 +6368,7 @@ static int bs_so_cache_restore(void) {
         fclose(f);
     }
     // ★ bs_hexieq 的语义：**相等返回 0，不等返回 1**（踩过一次，别再反）
-    if (!bs_md5_file(SO_CACHE_SO, got, sizeof(got)) || !got[0] ||
+    if (!bs_md5_file(cso, got, sizeof(got)) || !got[0] ||
         (want[0] && bs_hexieq(got, want) != 0)) {
         bs_log("[so] cache md5 %s != record %s -> ignore cache", got, want);
         free(b);
@@ -6362,8 +6383,8 @@ static int bs_so_cache_restore(void) {
     }
     int ok = bs_write_file_atomic(DATA_DIR "/beta.so", b, n);
     if (ok)
-        bs_evt("[so] ★★ restored from LOCAL CACHE (md5=%s %lu B %d vers) -> skip download",
-               got, (unsigned long)n, gvn);
+        bs_evt("[so] ★★ restored from LOCAL CACHE prj=%s (md5=%s %lu B %d vers) -> skip download",
+               g_prj, got, (unsigned long)n, gvn);
     else
         bs_log("[so] cache restore write failed -> fall back to download");
     free(b);
@@ -6374,7 +6395,9 @@ static int bs_so_cache_restore(void) {
 ///   动机：刚升级时 .bsp_cache 还是空的，若等到下次写包才建母本，那中间每次
 ///   App 重启仍要走一次全量下载。这里直接用现有可解析的 beta.so 补种 ⇒ 零下载。
 static void bs_so_cache_seed(void) {
-    if (access(SO_CACHE_SO, F_OK) == 0) return;      // 已有母本，不动
+    char cso[128] = {0}, cmd5[128] = {0};
+    bs_so_cache_path(cso, sizeof(cso), cmd5, sizeof(cmd5));
+    if (access(cso, F_OK) == 0) return;              // 已有本项目母本，不动
     unsigned char *b = NULL;
     size_t n = 0;
     if (!bs_read_file(DATA_DIR "/beta.so", &b, &n)) return;
@@ -6382,8 +6405,8 @@ static void bs_so_cache_seed(void) {
     int gvn = bs_scan_so_vers(b, n, gv, EK_VERS_MAX);
     if (gvn > 0) {
         bs_so_cache_save(b, n);
-        bs_evt("[so] cache seeded from local beta.so (%lu B %d vers) -> next restart costs 0",
-               (unsigned long)n, gvn);
+        bs_evt("[so] cache seeded from local beta.so prj=%s (%lu B %d vers) -> next restart costs 0",
+               g_prj, (unsigned long)n, gvn);
     }
     free(b);
 }

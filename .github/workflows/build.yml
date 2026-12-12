@@ -52,7 +52,7 @@ jobs:
       - name: Sanity strings
         run: |
           strings bs_unlock.dylib | grep -q "keyhunt" || (echo "MISSING keyhunt" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.103" || (echo "MISSING v6.103" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.104" || (echo "MISSING v6.104" && exit 1)
           # ★ v6.101：mach port 阈值重生 + autosvc 强制 OFF->ON 两阶段
           #   动机见源码 v6.101 注释：桩不应答 recv rep key -> 每次连接净残留 ~3.89 port
           #   -> 撞 PORT_SPACE 114727 -> 内核 SIGKILL Agent（App 服务关闭不可自愈）。
@@ -107,6 +107,13 @@ jobs:
           strings bs_unlock.dylib | grep -q "restored from LOCAL CACHE" || (echo "MISSING v6.103 cache restore path" && exit 1)
           strings bs_unlock.dylib | grep -q "ignore cache" || (echo "MISSING v6.103 cache validation" && exit 1)
           strings bs_unlock.dylib | grep -q "cache seeded from local beta.so" || (echo "MISSING v6.103 cache seed" && exit 1)
+          # ★★★★★ v6.104（2026-12-12）：母本**按项目分文件** —— 切断跨项目污染。
+          #   旧版共享 beta_last.so：同机换项目时 restore 会把别的项目的包写回
+          #   DATA_DIR，而项目闸门在 restore 之前就跑了，/ver 又拿不到时设备会
+          #   带着错项目的包跑到下一轮。
+          strings bs_unlock.dylib | grep -q "beta_last_%s.so" || (echo "MISSING v6.104 per-prj cache path" && exit 1)
+          strings bs_unlock.dylib | grep -q "restored from LOCAL CACHE prj=%s" || (echo "MISSING v6.104 prj-tagged restore" && exit 1)
+          strings bs_unlock.dylib | grep -q "cache seeded from local beta.so prj=%s" || (echo "MISSING v6.104 prj-tagged seed" && exit 1)
           if strings bs_unlock.dylib | grep -q "button found -> tap"; then
             echo "FATAL: blind UIButton tap path is back (can flip service OFF)" && exit 1
           fi
@@ -129,7 +136,7 @@ jobs:
           strings bs_unlock.dylib | grep -q "hard-fail CLEARED by center run evidence" || (echo "MISSING v6.66 hard-fail clear on center run" && exit 1)
           # ★ v6.67：func-nil 是本 dylib 唯一允许的自动运行路径
           strings bs_unlock.dylib | grep -q "func-nil EXEMPT: hard-fail bypassed" || (echo "MISSING v6.67 func-nil hard-fail exemption" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.103" || (echo "MISSING v6.103 tag" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.104" || (echo "MISSING v6.104 tag" && exit 1)
           if strings bs_unlock.dylib | grep -q "v6\.99p2"; then echo "STALE: v6.99p2 banner still present" && exit 1; fi
           # ★ v6.96：中控停止同步取证（8235「停了又自己跑」根治，2026-11-24）
           strings bs_unlock.dylib | grep -q "center stop operate captured" || (echo "MISSING v6.96 center-stop sync" && exit 1)
@@ -501,7 +508,7 @@ jobs:
           echo "=== probe variant carries the lock banner + own version tag ==="
           strings bs_unlock_probe.dylib | grep -q "probe-locked build, MODE_UNLOCK not compiled" \
             || (echo "MISSING v6.62 probe-lock banner" && exit 1)
-          strings bs_unlock_probe.dylib | grep -q "v6.103p" || (echo "MISSING v6.103p probe version tag" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "v6.104p" || (echo "MISSING v6.104p probe version tag" && exit 1)
 
           echo "=== full build must NOT carry the lock banner (macro really gated) ==="
           if strings bs_unlock.dylib | grep -q "probe-locked build"; then
