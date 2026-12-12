@@ -1097,9 +1097,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.101fp"
+  #define BS_DYLIB_VER     "v6.101gp"
 #else
-  #define BS_DYLIB_VER     "v6.101f"
+  #define BS_DYLIB_VER     "v6.101g"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -9781,6 +9781,8 @@ static BSAutosvcHelper *g_as_helper = nil;
 static int  g_as_saw_alive     = 0;    // 本 App 生命周期内见过 Agent 活着
 static long g_as_last_panic_ts = 0;    // 上次尝试上报的时间（防抖 180s）
 
+static int  bs_conf_str_key(const char *want, char *out, size_t cap);   // v6.101f（实现见 bs_conf_int_key 旁）
+
 static long bs_panic_done_ep(void) {
     FILE *f = fopen(PANIC_DONE_PATH, "r");
     if (!f) return 0;
@@ -9823,8 +9825,10 @@ static int bs_panic_upload(const char *why, int boot, const char *hbtxt, long hb
                            int apid, int mp, int run) {
     char host[128] = {0};
     char devbuf[96] = {0};
-    const char *dev = g_token[0] ? g_token : "";
-    if (!dev[0] && hbtxt) {                     // App 侧 token 为空时从黑匣子行取
+    // ★ devid 优先取黑匣子行里的 dev=（Agent 写的真实设备码）；
+    //   App 侧 g_token 可能是 conf 里的旧值/默认值。
+    const char *dev = "";
+    if (hbtxt) {
         const char *q = strstr(hbtxt, "dev=");
         if (q) {
             q += 4;
@@ -9834,11 +9838,27 @@ static int bs_panic_upload(const char *why, int boot, const char *hbtxt, long hb
             dev = devbuf;
         }
     }
-    if (!dev[0]) { bs_log("[panic] no devid -> skip upload"); return -1; }
-    if (!bs_get_host_c(host, sizeof(host)) || !host[0]) {
-        bs_log("[panic] no host -> skip upload");
-        return -1;
+    if (!dev[0] && g_token[0]) dev = g_token;
+    if (!dev[0] || !strcmp(dev, "-")) { bs_log("[panic] no devid -> skip upload"); return -1; }
+
+    // ★★★★★ v6.101f 现场实证（.219，2026-12-12）：App 进程**不跑** bs_load_conf()，
+    //   g_host/g_port 一直是编译期默认值 ⇒ 第一版拼出 http://8.153.176.121:27391/devlog
+    //   （27391 是中控端口，云端 devlog 在 38471），结果 `uploaded 16798 B http=0`。
+    //   所以端点自己从 conf 读：cardhost（云端固定入口，带端口）优先 →
+    //   host+port（中控，/devlog 会转发云端）→ 编译期默认。
+    char base[192] = {0};
+    char hv[128] = {0};
+    if (bs_conf_str_key("cardhost", hv, sizeof(hv)) && hv[0]) {
+        snprintf(base, sizeof(base), "%s", hv);
+    } else if (bs_conf_str_key("host", hv, sizeof(hv)) && hv[0]) {
+        int pt = g_port;
+        char pv[32] = {0};
+        if (bs_conf_str_key("port", pv, sizeof(pv)) && pv[0] && atoi(pv) > 0) pt = atoi(pv);
+        snprintf(base, sizeof(base), "%s:%d", hv, pt);
+    } else if (bs_get_host_c(host, sizeof(host)) && host[0]) {
+        snprintf(base, sizeof(base), "%s:%d", host, g_port);
     }
+    if (!base[0]) { bs_log("[panic] no endpoint -> skip upload"); return -1; }
 
     struct stat st;
     int m_pend = (stat(DATA_DIR "/.autosvc_pending", &st) == 0);
@@ -9873,15 +9893,14 @@ static int bs_panic_upload(const char *why, int boot, const char *hbtxt, long hb
     if (off == 0 || off >= cap) { free(b); return -1; }
 
     char url[640];
-    snprintf(url, sizeof(url), "http://%s:%d/devlog?key=%s&src=panic",
-             host, g_port, dev);
+    snprintf(url, sizeof(url), "http://%s/devlog?key=%s&src=panic", base, dev);
     size_t on = 0;
     long   code = 0;
     unsigned char *res = bs_http_post_ex(url, "text/plain", b, off, &on, &code);
     if (res) free(res);
     free(b);
-    bs_log("[panic] uploaded %zu B why=%s boot=%d http=%ld", off,
-           why ? why : "?", boot, code);
+    bs_log("[panic] uploaded %zu B why=%s boot=%d http=%ld ep=%s", off,
+           why ? why : "?", boot, code, base);
     bs_evt("[panic] agent gone snapshot sent (%zu B http=%ld boot=%d age=%lds)",
            off, code, boot, age);
     return (code == 200) ? 0 : -1;
@@ -10019,6 +10038,38 @@ static int bs_spawn_agent(pid_t *out) {
 //   关掉服务时必须尊重，误拉比不拉更难解释。
 // ★ v6.101e：App 进程里最小化的单键读取（App 分支在 bs_load_conf 之前就 return，
 //   拿不到 g_off_recycle_en）。只认 int 值，读不到就给默认值，不做任何副作用。
+/// ★ v6.101f：读 conf 的**字符串**键（bs_conf_int_key 只会返 0/1，读不了 host:port）。
+///   只给 App 进程的 panic 上报用：App 侧**不跑** bs_load_conf()，
+///   g_host/g_port 一直是编译期默认值，直接拿它们拼 URL 必然打错端口。
+static int bs_conf_str_key(const char *want, char *out, size_t cap) {
+    if (!out || cap < 2) return 0;
+    out[0] = 0;
+    FILE *fp = fopen(PULL_CONF, "r");
+    if (!fp) fp = fopen(DATA_DIR "/bs_pull.conf", "r");
+    if (!fp) return 0;
+    int hit = 0;
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *k = line;
+        while (*k == ' ' || *k == '\t') k++;
+        char *ke = k + strlen(k);
+        while (ke > k && (ke[-1] == ' ' || ke[-1] == '\t' || ke[-1] == '\r')) *--ke = 0;
+        if (strcmp(k, want)) continue;
+        char *v = eq + 1;
+        while (*v == ' ' || *v == '\t') v++;
+        char *ve = v + strlen(v);
+        while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t' || ve[-1] == '\r' || ve[-1] == '\n')) *--ve = 0;
+        snprintf(out, cap, "%s", v);
+        hit = 1;
+        break;
+    }
+    fclose(fp);
+    return hit;
+}
+
 static int bs_conf_int_key(const char *want, int dflt) {
     FILE *fp = fopen(PULL_CONF, "r");
     if (!fp) fp = fopen(DATA_DIR "/bs_pull.conf", "r");
