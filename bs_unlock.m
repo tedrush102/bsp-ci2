@@ -6346,8 +6346,9 @@ static int bs_so_cache_restore(void) {
         }
         fclose(f);
     }
+    // ★ bs_hexieq 的语义：**相等返回 0，不等返回 1**（踩过一次，别再反）
     if (!bs_md5_file(SO_CACHE_SO, got, sizeof(got)) || !got[0] ||
-        (want[0] && bs_hexieq(got, want) == 0)) {
+        (want[0] && bs_hexieq(got, want) != 0)) {
         bs_log("[so] cache md5 %s != record %s -> ignore cache", got, want);
         free(b);
         return 0;
