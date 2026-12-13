@@ -1136,9 +1136,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.107p"
+  #define BS_DYLIB_VER     "v6.107bp"
 #else
-  #define BS_DYLIB_VER     "v6.107"
+  #define BS_DYLIB_VER     "v6.107b"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -1726,6 +1726,7 @@ static int bs_ek_only_allow(const char *verhex) {
 //   才是真定义 —— C11 6.9.2 允许，clang 不报。
 static uintptr_t g_base;
 static void bs_mh_snapshot(uintptr_t base);
+static int  bs_conf_int_key(const char *want, int dflt);   /* v6.107b（实体在 App 段） */
 
 // ★ v6.25d：bs_evt 本体定义在文件后段（事件专道），而离线桩线程在此处就要用，
 //   补一条前置声明，避免 clang 隐式声明（可变参数函数隐式声明是 UB）。
@@ -1786,6 +1787,7 @@ static volatile int  g_off_max_uptime = 864000;  // 10 天（conf: maxuptime=）
 static volatile int  g_off_repkey_en   = 0;      // conf: offrepkey=
 static volatile long g_off_n_rk        = 0;      // 成功发出的 rep key 包数
 static volatile long g_off_n_rk_skip   = 0;      // 因字典为空而放弃的次数（必须为 0 才好）
+static volatile int  g_off_rk_conf     = 0;      // 1 = 已经惰性读过一次 conf
 static volatile long g_off_n_adopt    = 0;       // 累计被 poller 接管的连接数
 #define OFF_MP_TTL      300                 // 采样最短间隔（秒），避免频繁 mach_port_names
 
@@ -2424,6 +2426,15 @@ static int off_write_all(int fd, const uint8_t *b, size_t n) {
 }
 
 static int off_send_repkey(off_conn_t *c) {
+    if (!g_off_repkey_en && !g_off_rk_conf) {
+        /* ★ v6.107b（.219 现场实证 v6.101f 同款坑）：App 进程**不跑 bs_load_conf()**，
+           而桩恰恰跑在 App 侧 —— 全局 g_off_repkey_en 永远是编译期默认 0，
+           写在 conf 里的 offrepkey=1 根本不会被读到。这里一次性直接读文件，
+           只读一次（g_off_rk_conf 落位），不增加每连接开销。 */
+        g_off_rk_conf   = 1;
+        g_off_repkey_en = bs_conf_int_key("offrepkey", 0);
+        bs_log("[off] offrepkey lazy-conf = %d (App-side, g_off_repkey_en)", g_off_repkey_en);
+    }
     if (!g_off_repkey_en)  return 0;
     if (c->fd < 0 || c->rk_sent) return 0;
     /* 没找回会话 key 就加密不了，发了也是废包 —— 宁可让厂商按老路超时重连 */
