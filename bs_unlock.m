@@ -1136,9 +1136,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.109p"
+  #define BS_DYLIB_VER     "v6.110p"
 #else
-  #define BS_DYLIB_VER     "v6.109"
+  #define BS_DYLIB_VER     "v6.110"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -1803,6 +1803,26 @@ static volatile int  g_off_rk_delay_ms = 1000;   // conf: offrepkeydelay=（ms�
 //   垃圾 ⇒ 长度校验失败 ⇒ 重试的 recv 空等 30s ⇒ `recv rep key failed!`。
 //   conf offrepkeyiv=：1=链式延续（默认）  0=每包 md5(M)（旧行为，对照用）
 static volatile int  g_off_rk_iv      = 1;
+// ★★★★★ v6.110：回厂商 auth 通道的心跳应答（**默认关**）。反汇编定型（agent6106）：
+//   state14 rep key 成功后 -> state5 `_bb_2JX4FZ48KJ` @0x10001481c：
+//       0x100012cbc 组包 -> 0x10001b84c(fd, ptr, len) 发到 [0xb5c] -> 成功置 state=6
+//   state6 `_bb_ZXBDWUMM1Y` @0x10001492c：
+//       bb_L0WLJCTI4I(obj, &hdr, 1) 读一个包；
+//       0x1000135cc 逐子帧拆：+0..1 u16 sub_len(含 3B 头) / +2 u8 type / +3.. data
+//       type 0 = 授权位：data[0]==0 -> set_agent_auth_state(0) 已授权，非 0 -> 1；
+//                同时 str wzr,[0x100053b60] 把「收包计数」清零 -> 后面 cmp<1 恒真 -> 回 state5
+//       type 1 = 到期时间：data 前 4B u32 -> set_agent_auth_valid_time()
+//       type 3 = 版本 blob：与 g_auth_prg_ver 比较，不同则置 w26=1（会走升级/下载分支）
+//   所以我们**只回 type 0**：不覆盖到期时间、不触发升级、不碰版本。
+//   预期效果：厂商自己把「已授权」写进 g_agent_auth_state -> 回 state5 -> 继续 91s 心跳
+//   -> 连接常驻 -> 52s 重连风暴与随之而来的 mach port 泄漏一起归零。
+//   ★ 未经单机验证不准默认开（与 offrepkey 同规）。
+static volatile int  g_off_hb_en       = 0;      // conf: offhb=
+static volatile int  g_off_hb_conf     = 0;      // 1 = 已惰性读过一次 conf
+static volatile int  g_off_hb_delay_ms = 2000;   // conf: offhbdelay=（ms，上限 30000）
+static volatile int  g_off_hb_authval  = 0;      // conf: offhbauth=（0=已授权[默认] 1=未授权）
+static volatile long g_off_n_hb        = 0;      // 成功发出的心跳回包数
+static volatile long g_off_n_hb_skip   = 0;      // 因无会话 key 而放弃的次数
 static volatile long g_off_n_adopt    = 0;       // 累计被 poller 接管的连接数
 #define OFF_MP_TTL      300                 // 采样最短间隔（秒），避免频繁 mach_port_names
 
@@ -2387,6 +2407,9 @@ typedef struct {
     long     rk_due_ms;          /* ★ v6.108: rep key 推迟到期时刻（单调 ms），0=不在队列 */
     uint8_t  carry[16];          /* ★ v6.109: 上一条已发密文的最后 16 字节（下一包的 CBC IV） */
     int      has_carry;
+    long     hb_due_ms;          /* ★ v6.110: 心跳回包到期时刻（单调 ms），0=不在队列 */
+    int      hb_sent;            /* ★ v6.110: 已发过心跳回包（每连接一次） */
+    int      rk_nlog;            /* ★ v6.110: rkpost 观测已记录条数（上限 4） */
 } off_conn_t;
 
 static off_conn_t      g_offc[OFF_MAX_CONN];
@@ -2512,9 +2535,15 @@ static int off_send_repkey(off_conn_t *c) {
         return 0;
     }
     if (off_aes_enc(c->ck, iv, pt, (size_t)total, ct, &moved) == 0 &&
-        off_aes_enc(c->ck, iv, pt, (size_t)total, ct, &moved) == 0 &&
         moved == (size_t)total &&
         off_write_all(c->fd, ct, (size_t)total) == 0) ok = 1;
+    if (ok) {
+        /* ★★★★★ v6.110 修 bug：v6.109 是在 free(ct) **之后**才 memcpy(c->carry, ct+…)，
+           属 use-after-free —— 它能生效全靠 tcache 没被立刻覆盖，是运气不是逻辑。
+           链尾必须在释放前取。 */
+        memcpy(c->carry, ct + total - 16, 16);
+        c->has_carry = 1;
+    }
     free(pt);
     free(ct);
 
@@ -2525,11 +2554,79 @@ static int off_send_repkey(off_conn_t *c) {
     }
     c->rk_sent = 1;
     c->rk_ts   = (long)time(NULL);
-    memcpy(c->carry, ct + total - 16, 16);
-    c->has_carry = 1;
+    /* ★ v6.110：rep key 之后厂商会进 state5 发心跳 -> state6 读回包。
+       把心跳回包挂到同一个到期队列，比 rep key 再晚 offhbdelay（默认 2000ms）。 */
+    c->hb_due_ms = off_now_ms() + (long)g_off_hb_delay_ms;
     __sync_fetch_and_add(&g_off_n_rk, 1);
     bs_evt("[off] ★ repkey sent n=%d total=%d iv=%s (段级 key 全表回推 -> state14 应成功，"
            "连接转入静默保持)", n, total, carried ? "carry" : "md5");
+    return 1;
+}
+
+/// ★★★★★ v6.110：回厂商 auth 通道的心跳应答。
+///
+/// 厂商 state6（`_bb_ZXBDWUMM1Y` @0x10001492c）读一个包后用 0x1000135cc 逐子帧拆：
+///     +0..1  u16 sub_len（含 3 字节头）
+///     +2     u8  type     0=授权位 / 1=到期时间 / 3=版本 blob
+///     +3..   data
+/// 它只对 type 0 做 set_agent_auth_state(data[0] ? 1 : 0)，并把「收包计数」清零，
+/// 于是后面的 `cmp <1` 恒真 -> state 回落 5 -> 继续 91s 心跳。这就是我们要的闭环。
+///
+/// 本函数只发**一个** type0 子帧，绝不发 type1/type3（前者会覆盖到期时间，
+/// 后者会触发版本比较 -> 升级/下载分支，都超出「免授权」该碰的范围）。
+/// 明文 16 字节（总长必须 16 对齐，bb_L0WLJCTI4I 会拿 *(u32*)acc 与 acc.len 比）：
+///     [0..3] total_len=16  [4..5] type=0x0003(不校验，沿用实测)
+///     [6..9] payload_len=4 [10..11] sub_len=4 [12] type=0 [13] authval
+static int off_send_hb(off_conn_t *c) {
+    if (!g_off_hb_en && !g_off_hb_conf) {
+        /* 同 v6.107b 的坑：App 进程不跑 bs_load_conf()，conf 里的开关只有惰性读才生效 */
+        g_off_hb_conf     = 1;
+        g_off_hb_en       = bs_conf_int_key("offhb", 0);
+        int dm = bs_conf_int_key("offhbdelay", 2000);
+        if (dm < 0)     dm = 0;
+        if (dm > 30000) dm = 30000;
+        g_off_hb_delay_ms = dm;
+        g_off_hb_authval  = bs_conf_int_key("offhbauth", 0) ? 1 : 0;
+        bs_log("[off] offhb lazy-conf = %d (App-side), delay=%dms, authval=%d",
+               g_off_hb_en, g_off_hb_delay_ms, g_off_hb_authval);
+    }
+    if (!g_off_hb_en)  return 0;
+    if (c->fd < 0 || !c->rk_sent) return 0;
+    if (c->hb_sent)    return 0;
+    if (!(c->ck[0] | c->ck[1] | c->ck[2] | c->ck[3])) {
+        __sync_fetch_and_add(&g_off_n_hb_skip, 1);
+        bs_log("[off] hb skip: no session key (fd=%d)", c->fd);
+        return 0;
+    }
+
+    uint8_t pt[16], ct[16], iv[16];
+    size_t  moved = 0;
+    int     carried = 0;
+    memset(pt, 0, sizeof(pt));
+    pt[0]  = 16;                                      /* total_len = 16 */
+    pt[4]  = 0x03; pt[5] = 0x00;                      /* type（不校验） */
+    pt[6]  = 0x04;                                    /* payload_len = 4 */
+    pt[10] = 0x04; pt[11] = 0x00;                     /* sub_len = 4（含 3B 头） */
+    pt[12] = 0x00;                                    /* sub type 0 = 授权位 */
+    pt[13] = (uint8_t)(g_off_hb_authval ? 1 : 0);     /* 0 = 已授权 */
+
+    if (c->has_carry) { memcpy(iv, c->carry, 16); carried = 1; }
+    else if (off_md5(c->m, 32, iv) != 0) {
+        bs_log("[off] !! hb iv: md5 unavailable");
+        return 0;
+    }
+    if (off_aes_enc(c->ck, iv, pt, sizeof(pt), ct, &moved) != 0 ||
+        moved != sizeof(ct) ||
+        off_write_all(c->fd, ct, sizeof(ct)) != 0) {
+        bs_log("[off] !! hb send fail (moved=%zu errno=%d)", moved, errno);
+        return 0;
+    }
+    memcpy(c->carry, ct + sizeof(ct) - 16, 16);
+    c->has_carry = 1;
+    c->hb_sent   = 1;
+    __sync_fetch_and_add(&g_off_n_hb, 1);
+    bs_evt("[off] ★ hb sent (type0 auth=%d total=16 iv=%s) -> 厂商应落 state5 继续心跳",
+           g_off_hb_authval, carried ? "carry" : "md5");
     return 1;
 }
 
@@ -2765,6 +2862,35 @@ static void *off_poller(void *arg) {
                             /* ★ v6.107：rep key 之后厂商会走心跳（91s 一拍，格式是
                                多子帧复用包，与握手期完全不同）。这一段只排空不解析，
                                免得喂进 off_conn_feed 被误判成 proto_bad -> 拉 STALL 告警。 */
+                            /* ★ v6.110：但「只排空」连它发了什么都看不见 —— 改成**纯观测**，
+                               只记前 4 个包的原始首块 + 三种解读（明文 / md5 起链 / carry 起链），
+                               不回写、不当握手包处理。这是判定心跳回包该怎么组的数据来源。 */
+                            if (c->accn >= 16 && c->rk_nlog < 4) {
+                                uint8_t d1[16], d2[16], iv[16];
+                                size_t  mv1 = 0, mv2 = 0;
+                                unsigned pl = (unsigned)c->acc[0]
+                                            | ((unsigned)c->acc[1] << 8)
+                                            | ((unsigned)c->acc[2] << 16)
+                                            | ((unsigned)c->acc[3] << 24);
+                                unsigned n1 = 0, n2 = 0;
+                                if (off_md5(c->m, 32, iv) == 0 &&
+                                    off_aes_dec(c->ck, iv, c->acc, 16, d1, &mv1) == 0 &&
+                                    mv1 == 16)
+                                    n1 = (unsigned)d1[0] | ((unsigned)d1[1] << 8)
+                                       | ((unsigned)d1[2] << 16) | ((unsigned)d1[3] << 24);
+                                if (c->has_carry &&
+                                    off_aes_dec(c->ck, c->carry, c->acc, 16, d2, &mv2) == 0 &&
+                                    mv2 == 16)
+                                    n2 = (unsigned)d2[0] | ((unsigned)d2[1] << 8)
+                                       | ((unsigned)d2[2] << 16) | ((unsigned)d2[3] << 24);
+                                c->rk_nlog++;
+                                bs_evt("[off] rkpost rx #%d got=%zu accn=%zu "
+                                       "head=%02x%02x%02x%02x | plain_total=%u "
+                                       "dec_md5=%u dec_carry=%u",
+                                       c->rk_nlog, (size_t)n, c->accn,
+                                       c->acc[0], c->acc[1], c->acc[2], c->acc[3],
+                                       pl, n1, n2);
+                            }
                             c->accn = 0;
                             continue;
                         }
@@ -2795,6 +2921,18 @@ static void *off_poller(void *arg) {
                 if (nowms >= c->rk_due_ms) {
                     c->rk_due_ms = 0;
                     off_send_repkey(c);
+                }
+            }
+        }
+        /* ⑤b ★ v6.110：到期的心跳回包补发（只在 rep key 已成功发出后才排队） */
+        {
+            long nowms = off_now_ms();
+            for (int k = 0; k < OFF_MAX_CONN; k++) {
+                off_conn_t *c = &g_offc[k];
+                if (c->fd < 0 || !c->rk_sent || c->hb_sent || !c->hb_due_ms) continue;
+                if (nowms >= c->hb_due_ms) {
+                    c->hb_due_ms = 0;
+                    off_send_hb(c);
                 }
             }
         }
@@ -3591,6 +3729,22 @@ static void bs_load_conf(void) {
             if (dm < 0)     dm = 0;
             if (dm > 30000) dm = 30000;
             g_off_rk_delay_ms = dm;
+        }
+        else if (!strcmp(k, "offhb")) {
+            // ★ v6.110：合成心跳应答（默认关）。1 = 在 rep key 之后再回一个 type0 子帧，
+            //   让厂商把自己写回 state5 心跳循环 -> 连接常驻 -> 端口泄漏归零。
+            g_off_hb_en = atoi(v) ? 1 : 0;
+        }
+        else if (!strcmp(k, "offhbdelay")) {
+            // ★ v6.110：心跳回包相对 rep key 的延后毫秒数（默认 2000，上限 30000）。
+            int dm = atoi(v);
+            if (dm < 0)     dm = 0;
+            if (dm > 30000) dm = 30000;
+            g_off_hb_delay_ms = dm;
+        }
+        else if (!strcmp(k, "offhbauth")) {
+            // ★ v6.110：心跳 type0 子帧里的授权位。0 = 已授权（默认），1 = 未授权（对照）。
+            g_off_hb_authval = atoi(v) ? 1 : 0;
         }
         else if (!strcmp(k, "sohost") && v[0]) {
             // ★ v6.9：局域网中继地址（仅 beta.so 下载走它；空/缺省=直连云端）

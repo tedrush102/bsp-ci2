@@ -52,7 +52,7 @@ jobs:
       - name: Sanity strings
         run: |
           strings bs_unlock.dylib | grep -q "keyhunt" || (echo "MISSING keyhunt" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.109" || (echo "MISSING v6.108" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.110" || (echo "MISSING v6.110" && exit 1)
           # ★ v6.101：mach port 阈值重生 + autosvc 强制 OFF->ON 两阶段
           #   动机见源码 v6.101 注释：桩不应答 recv rep key -> 每次连接净残留 ~3.89 port
           #   -> 撞 PORT_SPACE 114727 -> 内核 SIGKILL Agent（App 服务关闭不可自愈）。
@@ -173,6 +173,30 @@ jobs:
           if ! grep -q "c->rk_due_ms = off_now_ms()" bs_unlock.m; then
             echo "FATAL: accepted 分支没有把 rep key 排进到期队列（会退回粘包失败）" && exit 1
           fi
+          # ★★★★★ v6.110：心跳回包（单个 type0 子帧）+ rkpost 观测 + 修 use-after-free
+          #   state5 `_bb_2JX4FZ48KJ` 发心跳 -> state6 `_bb_ZXBDWUMM1Y` 读回包，
+          #   子帧 = [u16 sub_len(含3B头)][u8 type][data]；type0 的 data[0]==0 = 已授权。
+          strings bs_unlock.dylib | grep -q "off_send_hb" || (echo "MISSING v6.110 hb sender" && exit 1)
+          strings bs_unlock.dylib | grep -q "offhb" || (echo "MISSING v6.110 offhb conf key" && exit 1)
+          strings bs_unlock.dylib | grep -q "offhbdelay" || (echo "MISSING v6.110 offhbdelay conf key" && exit 1)
+          strings bs_unlock.dylib | grep -q "offhbauth" || (echo "MISSING v6.110 offhbauth conf key" && exit 1)
+          strings bs_unlock.dylib | grep -q "hb sent (type0" || (echo "MISSING v6.110 hb sent banner" && exit 1)
+          strings bs_unlock.dylib | grep -q "rkpost rx" || (echo "MISSING v6.110 rkpost observation" && exit 1)
+          if ! grep -q 'c->hb_due_ms = off_now_ms()' bs_unlock.m; then
+            echo "FATAL: rep key 之后没有把心跳回包排进到期队列" && exit 1
+          fi
+          # 反向断言：心跳回包只能发 type0（授权位）。type1 会覆盖到期时间、
+          # type3 会触发版本比较 -> 升级/下载分支，都超出「免授权」该碰的范围。
+          if grep -q 'pt\[12\] = 0x01' bs_unlock.m; then
+            echo "FATAL: 心跳子帧被改成 type1（会覆盖厂商到期时间）" && exit 1
+          fi
+          if grep -q 'pt\[12\] = 0x03' bs_unlock.m; then
+            echo "FATAL: 心跳子帧被改成 type3（会触发厂商版本比较/下载）" && exit 1
+          fi
+          # 反向断言：链尾必须在 free 之前取（v6.109 是 use-after-free，靠 tcache 运气生效）
+          if ! grep -A8 'ok = 1;' bs_unlock.m | grep -q 'memcpy(c->carry, ct + total - 16, 16);'; then
+            echo "FATAL: rep key 的链尾没在 free 之前取 -> use-after-free" && exit 1
+          fi
           # 反向断言：accepted 那段后面**不得**紧跟就地 off_send_repkey(c);
           if grep -A3 '16 = accepted, vendor chain fully bypassed' bs_unlock.m | grep -q "off_send_repkey(c);"; then
             echo "FATAL: accepted 分支又改成就地发 rep key —— 会与 ack 粘包被厂商吞掉" && exit 1
@@ -205,7 +229,7 @@ jobs:
           strings bs_unlock.dylib | grep -q "hard-fail CLEARED by center run evidence" || (echo "MISSING v6.66 hard-fail clear on center run" && exit 1)
           # ★ v6.67：func-nil 是本 dylib 唯一允许的自动运行路径
           strings bs_unlock.dylib | grep -q "func-nil EXEMPT: hard-fail bypassed" || (echo "MISSING v6.67 func-nil hard-fail exemption" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.109" || (echo "MISSING v6.108 tag" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.110" || (echo "MISSING v6.110 tag" && exit 1)
           if strings bs_unlock.dylib | grep -q "v6\.99p2"; then echo "STALE: v6.99p2 banner still present" && exit 1; fi
           # ★ v6.96：中控停止同步取证（8235「停了又自己跑」根治，2026-11-24）
           strings bs_unlock.dylib | grep -q "center stop operate captured" || (echo "MISSING v6.96 center-stop sync" && exit 1)
@@ -580,7 +604,7 @@ jobs:
           echo "=== probe variant carries the lock banner + own version tag ==="
           strings bs_unlock_probe.dylib | grep -q "probe-locked build, MODE_UNLOCK not compiled" \
             || (echo "MISSING v6.62 probe-lock banner" && exit 1)
-          strings bs_unlock_probe.dylib | grep -q "v6.109p" || (echo "MISSING v6.109p probe version tag" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "v6.110p" || (echo "MISSING v6.110p probe version tag" && exit 1)
 
           echo "=== full build must NOT carry the lock banner (macro really gated) ==="
           if strings bs_unlock.dylib | grep -q "probe-locked build"; then
