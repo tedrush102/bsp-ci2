@@ -52,7 +52,7 @@ jobs:
       - name: Sanity strings
         run: |
           strings bs_unlock.dylib | grep -q "keyhunt" || (echo "MISSING keyhunt" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.106" || (echo "MISSING v6.106" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.107" || (echo "MISSING v6.107" && exit 1)
           # ★ v6.101：mach port 阈值重生 + autosvc 强制 OFF->ON 两阶段
           #   动机见源码 v6.101 注释：桩不应答 recv rep key -> 每次连接净残留 ~3.89 port
           #   -> 撞 PORT_SPACE 114727 -> 内核 SIGKILL Agent（App 服务关闭不可自愈）。
@@ -126,7 +126,7 @@ jobs:
           #   现在所有桩连接共用一个常驻 poller 线程，每连接只占一个堆槽位，线程恒为 1。
           #   下面这条反向断言守底线：桩里**不允许再出现** pthread_create(off_worker)。
           strings bs_unlock.dylib | grep -q "single-thread stub" || (echo "MISSING v6.106 poller banner" && exit 1)
-          strings bs_unlock.dylib | grep -q "port leak 3.89 -> 0 per reconnect" || (echo "MISSING v6.106 leak-zero evidence" && exit 1)
+          strings bs_unlock.dylib | grep -q "residual leak is vendor-side per socket" || (echo "MISSING v6.107 honest leak banner" && exit 1)
           strings bs_unlock.dylib | grep -q "conn slots full" || (echo "MISSING v6.106 slot cap" && exit 1)
           strings bs_unlock.dylib | grep -q "poller adopt #" || (echo "MISSING v6.106 adopt counter" && exit 1)
           # 阈值 conf 化 + uptime 兜底（不再依赖 mach_port_names 是否可用）
@@ -143,6 +143,18 @@ jobs:
           # 以及「桩里不再有 off_worker 线程」这条语义断言（pthread_create(off_worker)
           # 的调用点已从 off_start 移除；残留的 off_worker 函数体只是回退备份）。
           strings bs_unlock.dylib | grep -q "conn pkts=\[" || (echo "MISSING v6.106 conn pkts summary" && exit 1)
+
+          # ★★★★★ v6.107（2026-12-13）：合成 rep key 应答，掐断 52s 重连风暴。
+          # 协议依据 = Agent 反汇编 bb_L0WLJCTI4I / bb_recv_rep_key，见 memory 2026-12-13。
+          strings bs_unlock.dylib | grep -q "repkey sent n=" || (echo "MISSING v6.107 repkey sent" && exit 1)
+          strings bs_unlock.dylib | grep -q "head dict empty" || (echo "MISSING v6.107 empty-dict guard" && exit 1)
+          strings bs_unlock.dylib | grep -q "offrepkey" || (echo "MISSING v6.107 conf key" && exit 1)
+          if ! grep -q "off_send_repkey(c);" bs_unlock.m; then
+            echo "FATAL: accepted 分支没有把 rep key 补上（state14 会退回 52s 重连）" && exit 1
+          fi
+          if grep -q "offrepkey_en *=[^;]*1;" bs_unlock.m && ! grep -q "offrepkey_en *=[^;]*0;" bs_unlock.m; then
+            echo "FATAL: offrepkey 默认值被改成 1 —— 未经单机验证不准默认开" && exit 1
+          fi
           # 反向断言：poller 模式下 off_start 不许再创建线程 —— 二进制里
           # pthread_create 只允许出现在 poller_boot（1 次）与其它无关线程里；
           # 这里用源码级断言兜底（CI 有仓内源码）。
@@ -171,7 +183,7 @@ jobs:
           strings bs_unlock.dylib | grep -q "hard-fail CLEARED by center run evidence" || (echo "MISSING v6.66 hard-fail clear on center run" && exit 1)
           # ★ v6.67：func-nil 是本 dylib 唯一允许的自动运行路径
           strings bs_unlock.dylib | grep -q "func-nil EXEMPT: hard-fail bypassed" || (echo "MISSING v6.67 func-nil hard-fail exemption" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.106" || (echo "MISSING v6.106 tag" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.107" || (echo "MISSING v6.107 tag" && exit 1)
           if strings bs_unlock.dylib | grep -q "v6\.99p2"; then echo "STALE: v6.99p2 banner still present" && exit 1; fi
           # ★ v6.96：中控停止同步取证（8235「停了又自己跑」根治，2026-11-24）
           strings bs_unlock.dylib | grep -q "center stop operate captured" || (echo "MISSING v6.96 center-stop sync" && exit 1)
@@ -543,7 +555,7 @@ jobs:
           echo "=== probe variant carries the lock banner + own version tag ==="
           strings bs_unlock_probe.dylib | grep -q "probe-locked build, MODE_UNLOCK not compiled" \
             || (echo "MISSING v6.62 probe-lock banner" && exit 1)
-          strings bs_unlock_probe.dylib | grep -q "v6.106p" || (echo "MISSING v6.106p probe version tag" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "v6.107p" || (echo "MISSING v6.107p probe version tag" && exit 1)
 
           echo "=== full build must NOT carry the lock banner (macro really gated) ==="
           if strings bs_unlock.dylib | grep -q "probe-locked build"; then

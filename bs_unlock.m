@@ -1136,9 +1136,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.106p"
+  #define BS_DYLIB_VER     "v6.107p"
 #else
-  #define BS_DYLIB_VER     "v6.106"
+  #define BS_DYLIB_VER     "v6.107"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -1721,6 +1721,12 @@ static int bs_ek_only_allow(const char *verhex) {
     "080003332e312e3023000a34326336393731656162646337326335303665333663656538"\
     "3537363630643607000b7518569f67b5df"
 
+// ★ v6.107：rep key 组包要用到头字典快照与模块基址，两者实体都在文件后段。
+//   g_base 这里是 tentative definition，后面的 `static uintptr_t g_base = 0;`
+//   才是真定义 —— C11 6.9.2 允许，clang 不报。
+static uintptr_t g_base;
+static void bs_mh_snapshot(uintptr_t base);
+
 // ★ v6.25d：bs_evt 本体定义在文件后段（事件专道），而离线桩线程在此处就要用，
 //   补一条前置声明，避免 clang 隐式声明（可变参数函数隐式声明是 UB）。
 static void bs_evt(const char *fmt, ...);
@@ -1770,7 +1776,16 @@ static volatile int  g_off_mp_soft    = 50000;   // 软阈：只告警（conf: m
 static volatile int  g_off_mp_hard    = 70000;   // 硬阈：请求重生（conf: mphard=）
 static volatile long g_off_recycle_ts = 0;       // 最近一次请求重生的时刻（冷却用）
 static volatile long g_bs_boot_ts     = 0;       // 本进程首次进桩的时间（uptime 兜底基准）
-static volatile int  g_off_max_uptime = 864000;  // 10 天（conf: maxuptime=，0=关）
+static volatile int  g_off_max_uptime = 864000;  // 10 天（conf: maxuptime=）
+
+// ★★★★★ v6.107（12-13）：rep key 应答 —— 让厂商 state14 成功，从根上掐掉 52s 重连。
+//   动机：v6.106 实测只把端口泄漏 3.16 → 2.80/轮，没归零。残留是**厂商每轮自建
+//         server1/2/3 三个 socket** 造成的，stub 侧无从下手。唯一归零手段 =
+//         让连接别断（详见 .workbuddy/memory/2026-12-13.md 的协议还原）。
+//   默认 0：线上 750 台零影响，先在 .219 单机验证再谈灰度。
+static volatile int  g_off_repkey_en   = 0;      // conf: offrepkey=
+static volatile long g_off_n_rk        = 0;      // 成功发出的 rep key 包数
+static volatile long g_off_n_rk_skip   = 0;      // 因字典为空而放弃的次数（必须为 0 才好）
 static volatile long g_off_n_adopt    = 0;       // 累计被 poller 接管的连接数
 #define OFF_MP_TTL      300                 // 采样最短间隔（秒），避免频繁 mach_port_names
 
@@ -2349,6 +2364,8 @@ typedef struct {
     int      plens[16];
     unsigned short phdr[16];
     int      naccept;
+    int      rk_sent;            /* ★ v6.107: 1 = rep key 已发，连接转入静默保持 */
+    long     rk_ts;
     long     last;               /* 最近一次收到字节的时刻（空闲超时用） */
 } off_conn_t;
 
@@ -2363,6 +2380,106 @@ static pthread_once_t  g_off_once = PTHREAD_ONCE_INIT;
 ///   返回 0 = 还要更多数据；1 = 该关了这个连接。
 ///   逻辑与 v6.25j/v6.27 的 off_worker 逐条等价，只是把局部变量搬进槽位、
 ///   把 goto done 换成 return 1 —— 任何行为差异都是 bug。
+/* ------------------------------------------------------------------
+ * ★ v6.107：合成厂商的 `rep key` 应答（段级 key 全表回推）
+ *
+ * 厂商侧流程（`bb_recv_rep_key` @0x100016028 反汇编实证）：
+ *   v1 = bb_L0WLJCTI4I(buf, hdr2, 1);          // a3=1 ⇒ 加密包
+ *   if (v1 < 0)  -> "recv rep key failed!" -> close -> 5~30s 后重连   ← 52s 风暴
+ *   else {
+ *       for (i=0; i<len; i+=35) dict[3B]=32B;   // 3B 段号 + 32B 段密钥
+ *       if (count>0) { set_script_mushroom_head(); state=5; }   // 5 = 心跳待命
+ *       else         { "failed2!"; unlink(beta.so); close; }    // ★空表会删包
+ *   }
+ *
+ * 包体布局（`bb_L0WLJCTI4I` @0x100012e90 反汇编 + OFF_RESP80_HEX 实物反证）：
+ *   +0..3  uint32 LE total_len  （必须 == 整包字节数）
+ *   +4..5  uint16 LE type       （state14 里写完就没再读，不校验；沿用实测 0x0003）
+ *   +6..9  uint32 LE payload_len
+ *   +10..  payload = N × 35B
+ *   整包必须 16 对齐（否则客户端 return 1 无限重试），尾部补 0 即可。
+ *
+ * 为什么要回推「我们自己字典的副本」而不是另造：
+ *   这条回包会让厂商调 set_script_mushroom_head() **整表替换**（v6.5 反汇编实证
+ *   `str x19,[x8,#0x20]`，无合并）。回推当前字典 ⇒ 替换后内容不变 ⇒ 零语义变化。
+ * ------------------------------------------------------------------ */
+#define OFF_RK_MAX_REC   24      /* 24×35+10=850 -> 864 字节，远小于 MTU 链路的麻烦区 */
+
+/// 非阻塞 fd 上写满 n 字节（poller 线程里绝不能长时间阻塞）
+static int off_write_all(int fd, const uint8_t *b, size_t n) {
+    size_t off = 0;
+    int    spins = 0;
+    while (off < n) {
+        ssize_t w = send(fd, b + off, n - off, 0);
+        if (w > 0) { off += (size_t)w; spins = 0; continue; }
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && ++spins <= 40) {
+            struct pollfd p;
+            p.fd = fd; p.events = POLLOUT; p.revents = 0;
+            poll(&p, 1, 20);                  /* 最多等 ~800ms */
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+static int off_send_repkey(off_conn_t *c) {
+    if (!g_off_repkey_en)  return 0;
+    if (c->fd < 0 || c->rk_sent) return 0;
+    /* 没找回会话 key 就加密不了，发了也是废包 —— 宁可让厂商按老路超时重连 */
+    if (!(c->ck[0] | c->ck[1] | c->ck[2] | c->ck[3])) {
+        bs_log("[off] repkey skip: no session key (fd=%d)", c->fd);
+        return 0;
+    }
+    if (g_base) bs_mh_snapshot(g_base);
+    if (g_mh_n <= 0) {
+        /* ★ 铁律：空表会让厂商走 failed2 分支并 unlink beta.so，绝不可发 */
+        __sync_fetch_and_add(&g_off_n_rk_skip, 1);
+        bs_log("[off] !! repkey skip: head dict empty (空表会 unlink beta.so)");
+        return 0;
+    }
+
+    int n     = (g_mh_n > OFF_RK_MAX_REC) ? OFF_RK_MAX_REC : g_mh_n;
+    int plen  = n * 35;
+    int total = (10 + plen + 15) & ~15;
+
+    uint8_t *pt = (uint8_t *)calloc(1, (size_t)total);
+    uint8_t *ct = (uint8_t *)malloc((size_t)total);
+    if (!pt || !ct) { free(pt); free(ct); return 0; }
+
+    pt[0] = (uint8_t)(total        & 0xff);
+    pt[1] = (uint8_t)((total >>  8) & 0xff);
+    pt[2] = (uint8_t)((total >> 16) & 0xff);
+    pt[3] = 0;
+    pt[4] = 0x03; pt[5] = 0x00;                  /* type（不校验，沿用实测值） */
+    pt[6] = (uint8_t)(plen         & 0xff);
+    pt[7] = (uint8_t)((plen  >>  8) & 0xff);
+    pt[8] = 0; pt[9] = 0;
+    for (int i = 0; i < n; i++) memcpy(pt + 10 + (size_t)i * 35, g_mh_snap[i], 35);
+
+    uint8_t iv[16];
+    size_t  moved = 0;
+    int ok = 0;
+    if (off_md5(c->m, 32, iv) == 0 &&
+        off_aes_enc(c->ck, iv, pt, (size_t)total, ct, &moved) == 0 &&
+        moved == (size_t)total &&
+        off_write_all(c->fd, ct, (size_t)total) == 0) ok = 1;
+    free(pt);
+    free(ct);
+
+    if (!ok) {
+        bs_log("[off] !! repkey send fail (n=%d total=%d moved=%zu errno=%d)",
+               n, total, moved, errno);
+        return 0;
+    }
+    c->rk_sent = 1;
+    c->rk_ts   = (long)time(NULL);
+    __sync_fetch_and_add(&g_off_n_rk, 1);
+    bs_evt("[off] ★ repkey sent n=%d total=%d (段级 key 全表回推 -> state14 应成功，"
+           "连接转入静默保持)", n, total);
+    return 1;
+}
+
 static int off_conn_feed(off_conn_t *c) {
     for (;;) {
         if (c->needhdr) {
@@ -2458,6 +2575,7 @@ static int off_conn_feed(off_conn_t *c) {
                     }
                 }
                 bs_log("[off] #%d 16 = accepted, vendor chain fully bypassed", c->round);
+                off_send_repkey(c);       /* ★ v6.107：就地把 state14 要的包补上 */
                 c->want = 262;
             }
             memmove(c->acc, c->acc + plen, c->accn - plen);
@@ -2490,7 +2608,7 @@ static void off_conn_close(off_conn_t *c) {
                c->probefail ? " PROBE_FAIL" : "");
     }
     /* 只有 proto_bad 才计入连击 —— 客户端主动断开/两跳就关都是正常形态 */
-    if (c->proto_bad) {
+    if (c->proto_bad && !c->rk_sent) {
         int n = __sync_add_and_fetch(&g_off_fail_run, 1);
         g_off_last_bad = (long)time(NULL);
         {
@@ -2582,6 +2700,13 @@ static void *off_poller(void *arg) {
                     if (n > 0) {
                         c->accn += (size_t)n;
                         c->last  = (long)time(NULL);
+                        if (c->rk_sent) {
+                            /* ★ v6.107：rep key 之后厂商会走心跳（91s 一拍，格式是
+                               多子帧复用包，与握手期完全不同）。这一段只排空不解析，
+                               免得喂进 off_conn_feed 被误判成 proto_bad -> 拉 STALL 告警。 */
+                            c->accn = 0;
+                            continue;
+                        }
                         if (off_conn_feed(c)) { off_conn_close(c); break; }
                         continue;                 /* 还有数据就继续读 */
                     }
@@ -2605,9 +2730,12 @@ static void *off_poller(void *arg) {
         for (int k = 0; k < OFF_MAX_CONN; k++) {
             off_conn_t *c = &g_offc[k];
             if (c->fd < 0) continue;
-            if (now - c->last >= OFF_IDLE_TIMEOUT) {
-                bs_log("[off] stub idle %ds -> close (want=%d accn=%zu pkts=%d)",
-                       OFF_IDLE_TIMEOUT, c->want, c->accn, c->nplen);
+            /* ★ v6.107：静默保持态不能按 90s 扫 —— 厂商心跳间隔正好 91s，会被
+               我们当空闲掐掉，等于白做。给它 1 小时硬上限兜底（真死连接由厂商侧关）。 */
+            long lim = c->rk_sent ? 3600 : OFF_IDLE_TIMEOUT;
+            if (now - c->last >= lim) {
+                bs_log("[off] stub idle %lds -> close (want=%d accn=%zu pkts=%d rk=%d)",
+                       lim, c->want, c->accn, c->nplen, c->rk_sent);
                 off_conn_close(c);
             }
         }
@@ -2642,8 +2770,8 @@ static void off_poller_boot(void) {
     int rc = pthread_create(&th, &at, off_poller, NULL);
     pthread_attr_destroy(&at);
     if (rc == 0) {
-        bs_evt("[off] ★ poller started (v6.106 single-thread stub: "
-               "per-conn 0 thread, port leak 3.89 -> 0 per reconnect)");
+        bs_evt("[off] ★ poller started (v6.107 single-thread stub: "
+               "per-conn 0 thread; residual leak is vendor-side per socket)");
     } else {
         bs_log("[off] !! poller create fail rc=%d", rc);
     }
@@ -3371,6 +3499,11 @@ static void bs_load_conf(void) {
             // ★ v6.106：uptime 兜底（秒）。默认 864000 = 10 天；0 = 关闭。
             int n = atoi(v);
             if (n >= 0) g_off_max_uptime = n;
+        }
+        else if (!strcmp(k, "offrepkey")) {
+            // ★ v6.107：合成 rep key 应答（默认关）。1 = 把段级 key 全表回推给厂商，
+            //   让 state14 成功 -> 连接转入心跳保持 -> 52s 重连风暴消失。
+            g_off_repkey_en = atoi(v) ? 1 : 0;
         }
         else if (!strcmp(k, "sohost") && v[0]) {
             // ★ v6.9：局域网中继地址（仅 beta.so 下载走它；空/缺省=直连云端）
