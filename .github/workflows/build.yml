@@ -134,6 +134,8 @@ jobs:
           strings bs_unlock.dylib | grep -q "mpsoft" || (echo "MISSING v6.106 mpsoft conf" && exit 1)
           strings bs_unlock.dylib | grep -q "maxuptime" || (echo "MISSING v6.106 maxuptime conf" && exit 1)
           strings bs_unlock.dylib | grep -q "MAXUPTIME" || (echo "MISSING v6.106 uptime fallback" && exit 1)
+          # v6.106c: 每 10 次桩采样打一条 mp 曲线（可复核「泄漏归零」）
+          strings bs_unlock.dylib | grep -q "port-leak-curve" || (echo "MISSING v6.106c mp curve" && exit 1)
           if strings bs_unlock.dylib | grep -q "pthread_create fail rc"; then
             echo "NOTE: legacy off_worker kept for rollback (expected once)"
           fi

@@ -2663,8 +2663,14 @@ static void off_start(int fd) {
     if (!g_bs_boot_ts) g_bs_boot_ts = (long)time(NULL);   /* uptime 兜底基准（懒初始化） */
     /* port 哨兵：每 100 次拦截采一次。poller 模式下泄漏已归零，这一层退化为
        「慢增长体检」—— 保留是为了抓其它来源的 port 增长（厂商 SDK 自身等）。 */
-    if (g_off_n_stub % 100 == 0) {
+    if (g_off_n_stub % 10 == 0) {
         int mp = off_mp_sample(1);
+        /* ★ v6.106c（12-13）：采样点从每 100 次改每 10 次并**总打一条 mp=**。
+           动机：poller 之后「泄漏归零」需要一个可复核的曲线，不能只靠一句
+           「代码里没有 pthread_create」。厂商实际 30s 重连 ⇒ 10 次 ≈ 5 分钟一个点，
+           现场一条 tail 就能看出 mp 是平的还是有斜率。日志开销 = 每 5 分钟 1 行。 */
+        bs_log("[off] mp=%d (stub=%ld ok=%ld adopt=%ld hard=%d) port-leak-curve",
+               mp, g_off_n_stub, g_off_n_ok, g_off_n_adopt, g_off_mp_hard);
         if (mp >= g_off_mp_hard) {
             long now = (long)time(NULL);
             if (g_off_recycle_en) {
