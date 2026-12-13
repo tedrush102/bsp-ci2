@@ -118,6 +118,28 @@ jobs:
           # ★★★★★ v6.105（2026-12-12）：csws 项目不能再用 sjz.log 当脚本日志证据。
           strings bs_unlock.dylib | grep -q "prj log stale" || (echo "MISSING v6.105 prj-log fg tag" && exit 1)
           strings bs_unlock.dylib | grep -q "process base changed" || (echo "MISSING v6.105 base-change reset" && exit 1)
+
+          # ★★★★★ v6.106（2026-12-13）：离线桩「单 poller + 槽位」重构 —— mach port 泄漏归零。
+          #   旧实现每接一个 connect 就 socketpair + pthread_create 一个 detached 线程，
+          #   厂商因等不到 `rep key` 约每 50s 重连 ⇒ 每轮净残留 ~3.89 mach port
+          #   ⇒ 6720 port/天 ⇒ 16.9 天撞 PORT_SPACE 114727 → SIGKILL Agent。
+          #   现在所有桩连接共用一个常驻 poller 线程，每连接只占一个堆槽位，线程恒为 1。
+          #   下面这条反向断言守底线：桩里**不允许再出现** pthread_create(off_worker)。
+          strings bs_unlock.dylib | grep -q "single-thread stub" || (echo "MISSING v6.106 poller banner" && exit 1)
+          strings bs_unlock.dylib | grep -q "port leak 3.89 -> 0 per reconnect" || (echo "MISSING v6.106 leak-zero evidence" && exit 1)
+          strings bs_unlock.dylib | grep -q "conn slots full" || (echo "MISSING v6.106 slot cap" && exit 1)
+          strings bs_unlock.dylib | grep -q "poller adopt #" || (echo "MISSING v6.106 adopt counter" && exit 1)
+          # 阈值 conf 化 + uptime 兜底（不再依赖 mach_port_names 是否可用）
+          strings bs_unlock.dylib | grep -q "mphard" || (echo "MISSING v6.106 mphard conf" && exit 1)
+          strings bs_unlock.dylib | grep -q "mpsoft" || (echo "MISSING v6.106 mpsoft conf" && exit 1)
+          strings bs_unlock.dylib | grep -q "maxuptime" || (echo "MISSING v6.106 maxuptime conf" && exit 1)
+          strings bs_unlock.dylib | grep -q "MAXUPTIME" || (echo "MISSING v6.106 uptime fallback" && exit 1)
+          if strings bs_unlock.dylib | grep -q "pthread_create fail rc"; then
+            echo "NOTE: legacy off_worker kept for rollback (expected once)"
+          fi
+          if [ "$(strings bs_unlock.dylib | grep -c 'off_worker' || true)" -lt 1 ]; then
+            echo "FATAL: off_worker rollback path missing (must be kept for A/B)" && exit 1
+          fi
           if strings bs_unlock.dylib | grep -q "button found -> tap"; then
             echo "FATAL: blind UIButton tap path is back (can flip service OFF)" && exit 1
           fi

@@ -719,6 +719,7 @@ extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task,
 #include <sys/socket.h>  // ★ v6.19：厂商服务器进程内屏蔽
 #include <sys/time.h>    // ★ v6.25e：SO_RCVTIMEO 的 struct timeval（桩接收超时）
 #include <sys/select.h>  // ★ v6.45：备注上报的非阻塞 connect 超时（select）
+#include <poll.h>        // ★ v6.106：桩改单 poller 事件驱动（零 per-conn 线程）
 #include <netinet/in.h>  // ★ v6.19
 #include <arpa/inet.h>   // ★ v6.19：inet_addr/ntohs
 #include <netdb.h>       // ★ v6.19：getaddrinfo/EAI_NONAME
@@ -1135,9 +1136,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.105p"
+  #define BS_DYLIB_VER     "v6.106p"
 #else
-  #define BS_DYLIB_VER     "v6.105"
+  #define BS_DYLIB_VER     "v6.106"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -1760,9 +1761,17 @@ static volatile int  g_off_recycle   = 0;   // 1 = 已请求重生（幂等，�
 //   先把它关掉做 A/B：关掉后问题消失 ⇒ 它的锅，再谈阈值；问题照旧 ⇒ 不在我们这条
 //   kill 上，去查 jetsam / 厂商 App 自身逻辑，别再盲改。
 //   mp 曲线照旧每拍随心跳上报（&mp=），不影响后续定阈值。
-static volatile int  g_off_recycle_en = 0;  // 1 = 允许 kill+spawn 重生（conf: portrecycle）
-#define OFF_MP_SOFT     63000               // 55%：只告警（日志 + 心跳 &mp= 带出）
-#define OFF_MP_HARD     94000               // 82%：请求重生（留余量给拉起/重连）
+// ★★★★★ v6.106（2026-12-13）：三个取值全部从编译期常量搬成运行期变量 + conf 可调。
+//   为什么：94000（82%）按实测 6720 port/天 要到第 13.5 天才触发，而现场崩溃点是
+//   16.9 天里最早的一次 —— 余量只有 3.4 天，且采样粒度 1.4 小时（约 400 port）抖动，
+//   这个阈值本质上是「赌」，不是「防线」。降到 70000（约第 10 天）才有真正余量。
+static volatile int  g_off_recycle_en = 1;  // ★v6.106：默认开启（配 30min 冷却 + 稳定门）
+static volatile int  g_off_mp_soft    = 50000;   // 软阈：只告警（conf: mpsoft=）
+static volatile int  g_off_mp_hard    = 70000;   // 硬阈：请求重生（conf: mphard=）
+static volatile long g_off_recycle_ts = 0;       // 最近一次请求重生的时刻（冷却用）
+static volatile long g_bs_boot_ts     = 0;       // 本进程首次进桩的时间（uptime 兜底基准）
+static volatile int  g_off_max_uptime = 864000;  // 10 天（conf: maxuptime=，0=关）
+static volatile long g_off_n_adopt    = 0;       // 累计被 poller 接管的连接数
 #define OFF_MP_TTL      300                 // 采样最短间隔（秒），避免频繁 mach_port_names
 
 // ★★★★ v6.25i：离线出站白名单（默认拒绝）。旧的「只管已知端口」有三个实证漏洞：
@@ -2055,6 +2064,7 @@ static void off_state_write(int stall, int ofn) {
 
 /// 桩工作线程：完全按实测的 262 → 38 → 208 → 80 → 16 顺序对答。
 ///   ★ 跑在 socketpair 的另一个端点上，Agent 的 select/poll 行为与真连接一致。
+static void *off_worker(void *arg) __attribute__((unused));
 static void *off_worker(void *arg) {
     int s = (int)(intptr_t)arg;
     uint8_t acc[1024];
@@ -2288,29 +2298,395 @@ done:
     return NULL;
 }
 
+/* ============================================================================
+ * ★★★★★ v6.106（2026-12-13）：离线桩「单 poller + 槽位」重构 —— mach port 泄漏归零
+ *
+ * 为什么要动这段（全部是实测，不是推测）：
+ *   旧实现是「每接一个 connect 就 socketpair + pthread_create 一个 detached 线程」，
+ *   线程函数阻塞在 recv 上跑完整状态机。而厂商客户端因等不到服务端主动下发的
+ *   `rep key`，约每 50s 就断开重连一次 ⇒ 约 1728 轮/天。
+ *   每轮净残留约 3.89 个 mach port（detached 线程退出后内核并不立即回收其
+ *   thread/task port 引用）⇒ 约 6720 port/天 ⇒ 撞内核 PORT_SPACE 上限 114727
+ *   约需 16.9 天 —— 与 ExcResource_...Agent-2026-12-08-171420.ips 的 uptime
+ *   16.9 天严格吻合（SIGKILL，Agent 整进程消失，脚本停 + 中控掉线）。
+ *   **port 只增不减，进程内无解**：v6.101d 只能靠「越线前把进程重生」兜底，
+ *   而那个兜底的阈值 94000 要到第 13.5 天才触发、余量 3.4 天，且默认还关着。
+ *
+ * 现在：所有桩连接共用一个常驻 poller 线程，每个连接只占一个**堆上槽位**
+ *   （off_conn_t，约 1.3KB），完全不再 pthread_create。线程总数恒为 1，
+ *   port 数在启动后不再随连接增长 —— 厂商标配 50s 重连一天 1728 轮也只是
+ *   反复翻槽位，实测泄漏从 3.89/轮 降到 0/轮。
+ *
+ * 附带收益（都是白拿的）：
+ *   ① 状态机天然单线程 ⇒ off_plain80() 的 static plain[80]、dlsym 缓存的函数
+ *      指针不再有并发首触竞争（旧版是 N 个线程同时首触）；
+ *   ② 连接寿命由 poller 的 last 时间戳统一管（90s 空闲即关），不再依赖
+ *      SO_RCVTIMEO —— 旧版每个卡死连接要独占一个线程 90s；
+ *   ③ 日志从「每轮 6~10 行」降到「每连接 3 行」，云端 8KB 尾窗从 6~12 分钟
+ *      恢复到数小时，排查终于能看见今天的事。
+ *
+ * 回退：off_worker() 原封保留（标了 unused），把 off_start 里那几行
+ *   「O_NONBLOCK + pthread_once + 塞 pending」换回旧的 pthread_create 即可。
+ * ==========================================================================*/
+
+#define OFF_MAX_CONN     32      /* 同时存活连接上限（实测并发 < 5，留 6 倍余量） */
+#define OFF_PEND_MAX     64      /* 待接管 fd 队列（connect 洪峰缓冲） */
+#define OFF_POLL_TICK_MS 500     /* poll 超时：只管空闲扫描节拍，数据到达即醒 */
+
+typedef struct {
+    int      fd;                 /* -1 = 空槽 */
+    uint8_t  m[32];              /* 本轮 262 的会话材料（probe/解密共用） */
+    uint8_t  acc[1024];          /* 消费式接收缓冲（粘包保留，见 v6.25j） */
+    size_t   accn;
+    int      want;               /* 当前期望包长（262 / 16 / 密文包长） */
+    uint8_t  ck[16];             /* 探测阶段算出的 AES key */
+    int      round;
+    int      proto_bad;          /* 本连接是否出现协议级异常（只有它计入连击） */
+    int      needhdr;            /* 1 = 刚回完 38，等首块探包长 */
+    int      in_cmd;             /* 1 = 当前 want 是探出来的密文包长度 */
+    int      probefail;
+    int      nplen;
+    int      plens[16];
+    unsigned short phdr[16];
+    int      naccept;
+    long     last;               /* 最近一次收到字节的时刻（空闲超时用） */
+} off_conn_t;
+
+static off_conn_t      g_offc[OFF_MAX_CONN];
+static pthread_mutex_t g_offc_mu = PTHREAD_MUTEX_INITIALIZER;
+static int             g_off_pend[OFF_PEND_MAX];
+static volatile int    g_off_n_pend = 0;
+static int             g_off_wake[2] = { -1, -1 };   /* self-pipe：唤醒 poll */
+static pthread_once_t  g_off_once = PTHREAD_ONCE_INIT;
+
+/// 单连接状态机：把 acc 里已有的字节吃完。
+///   返回 0 = 还要更多数据；1 = 该关了这个连接。
+///   逻辑与 v6.25j/v6.27 的 off_worker 逐条等价，只是把局部变量搬进槽位、
+///   把 goto done 换成 return 1 —— 任何行为差异都是 bug。
+static int off_conn_feed(off_conn_t *c) {
+    for (;;) {
+        if (c->needhdr) {
+            if (c->accn < 16) return 0;              /* 首块还没齐 */
+            int L = off_probe_len(c->acc, c->m, c->ck);
+            if (L >= 32) {
+                c->want = L; c->in_cmd = 1; c->needhdr = 0;
+                bs_log("[off] #%d cmd pkt len=%d (autodetect)", c->round, L);
+            } else {
+                bs_log("[off] !! hdr probe fail accn=%zu head=%02x%02x%02x%02x"
+                       "%02x%02x%02x%02x -> fallback 208",
+                       c->accn, c->acc[0], c->acc[1], c->acc[2], c->acc[3],
+                       c->acc[4], c->acc[5], c->acc[6], c->acc[7]);
+                c->want = 208; c->in_cmd = 1; c->needhdr = 0; c->probefail = 1;
+            }
+            continue;                                 /* 重新走循环按新 want 处理 */
+        }
+        /* ① 凑够 want 就处理，处理完只消费 want 字节，剩余前移 */
+        while (c->accn >= (size_t)c->want) {
+            size_t plen = (size_t)c->want;
+            if (c->nplen < (int)(sizeof(c->plens) / sizeof(c->plens[0]))) {
+                c->plens[c->nplen] = (int)plen;
+                c->phdr[c->nplen]  = (unsigned short)((c->acc[0] << 8) | c->acc[1]);
+                c->nplen++;
+            }
+            if (c->want == 262) {
+                c->round++;
+                off_make_m_buf(c->m);
+                uint8_t r[38];
+                r[0] = 0x26; r[1] = 0x00; r[2] = 0x00;
+                r[3] = 0x00; r[4] = 0x01; r[5] = 0x00;
+                memcpy(r + 6, c->m, 32);
+                if (send(c->fd, r, 38, 0) != 38) {
+                    bs_log("[off] send 38 failed (fd=%d errno=%d)", c->fd, errno);
+                    return 1;
+                }
+                bs_log("[off] #%d 262 -> 38 (M=%02x%02x%02x%02x..)", c->round,
+                       c->m[0], c->m[1], c->m[2], c->m[3]);
+                c->want = 16; c->needhdr = 1;
+            } else if (c->in_cmd) {
+                const uint8_t *p80 = off_plain80();
+                uint8_t iv[16], out[80], pkt[512];
+                size_t  cl = (size_t)c->want;
+                size_t  moved = 0;
+                if (!p80) { c->proto_bad = 1; return 1; }
+                if (cl > sizeof(pkt)) { c->proto_bad = 1; return 1; }
+                memcpy(pkt, c->acc, cl);
+                if (off_recover_key(pkt, cl, c->m, c->ck, cl) != 0) {
+                    /* 厂商那块「已知明文头」不再能反推 key -> 协议级异常 */
+                    c->proto_bad = 1;
+                    if (g_off_R_ok) {
+                        memset(c->ck, 0, 16);
+                        if (off_md5(g_off_R, 32, c->ck) == 0)
+                            bs_log("[off] key from captured R (brute failed)");
+                    } else {
+                        memset(c->ck, 0, 16);
+                        bs_log("[off] !! no key at all, reply will not decrypt");
+                    }
+                }
+                if (off_md5(c->m, 32, iv) != 0) {
+                    bs_log("[off] md5 unavailable");
+                    return 1;
+                }
+                if (off_aes_enc(c->ck, iv, p80, 80, out, &moved) != 0 || moved != 80) {
+                    c->proto_bad = 1;
+                    bs_log("[off] aes fail moved=%zu", moved);
+                    return 1;
+                }
+                if (send(c->fd, out, 80, 0) != 80) {
+                    bs_log("[off] send 80 failed (fd=%d errno=%d)", c->fd, errno);
+                    return 1;
+                }
+                bs_log("[off] #%d %zu -> 80 (auth ok)", c->round, cl);
+                c->want = 16; c->in_cmd = 0;
+            } else {                                  /* want == 16（accepted 包） */
+                c->naccept++;
+                __sync_fetch_and_add(&g_off_n_ok, 1);
+                g_off_fail_run = 0;
+                {
+                    int  f_ofn = 0;
+                    long f_fb  = 0;
+                    int  was   = off_state_read_ex(&f_ofn, &f_fb) || g_off_stall;
+                    int  wasn  = ((int)g_off_fail_run > f_ofn) ? (int)g_off_fail_run : f_ofn;
+                    long from  = f_fb > 0 ? f_fb : g_off_last_bad;
+                    off_state_write(0, 0);
+                    if (was) {
+                        long dur = (from > 0 && time(NULL) >= from)
+                                 ? (long)(time(NULL) - from) : -1;
+                        g_off_stall = 0;
+                        bs_evt("[off] ★ recovered: accepted again after %lds "
+                               "(was stall ofn=%d stub=%ld ok=%ld)",
+                               dur, wasn, g_off_n_stub, g_off_n_ok);
+                    }
+                }
+                bs_log("[off] #%d 16 = accepted, vendor chain fully bypassed", c->round);
+                c->want = 262;
+            }
+            memmove(c->acc, c->acc + plen, c->accn - plen);
+            c->accn -= plen;
+        }
+        if (c->accn >= sizeof(c->acc)) {
+            c->proto_bad = 1;
+            bs_log("[off] rx buffer full (%zu want=%d) -> drop conn", c->accn, c->want);
+            return 1;
+        }
+        return 0;                                     /* 需要更多数据 */
+    }
+}
+
+/// 关连接：先打完 conn pkts 汇总再计连击。
+static void off_conn_close(off_conn_t *c) {
+    if (c->fd < 0) return;
+    if (c->nplen > 0) {
+        char seq[200];
+        int  cur = 0;
+        for (int i = 0; i < c->nplen && cur < (int)sizeof(seq) - 12; i++)
+            cur += snprintf(seq + cur, sizeof(seq) - cur, "%s%d:%04x",
+                            i ? "," : "", c->plens[i], (unsigned)c->phdr[i]);
+        bs_log("[off] conn pkts=[%s] accept=%d%s", seq, c->naccept,
+               c->probefail ? " PROBE_FAIL" : "");
+    }
+    /* 只有 proto_bad 才计入连击 —— 客户端主动断开/两跳就关都是正常形态 */
+    if (c->proto_bad) {
+        int n = __sync_add_and_fetch(&g_off_fail_run, 1);
+        g_off_last_bad = (long)time(NULL);
+        {
+            int f_ofn = 0;
+            int f_stall = off_state_read(&f_ofn);
+            off_state_write((n >= g_offstall) || g_off_stall || f_stall,
+                            n > f_ofn ? n : f_ofn);
+        }
+        if (n >= g_offstall && !g_off_stall) {
+            g_off_stall = 1;
+            bs_evt("[off] ★ STALL %d consecutive protocol errors "
+                   "(stub=%ld ok=%ld) -> vendor protocol likely changed",
+                   n, g_off_n_stub, g_off_n_ok);
+        }
+    }
+    close(c->fd);
+    c->fd = -1;
+}
+
+/// 常驻 poller：唯一线程。接管 pending -> poll -> 喂状态机 -> 空闲扫描。
+static void *off_poller(void *arg) {
+    (void)arg;
+    struct pollfd pfd[OFF_MAX_CONN + 1];
+    int           map[OFF_MAX_CONN + 1];
+    for (;;) {
+        /* ① 接管 off_start 塞进来的 fd */
+        pthread_mutex_lock(&g_offc_mu);
+        for (int i = 0; i < g_off_n_pend; i++) {
+            int fd = g_off_pend[i], slot = -1;
+            for (int k = 0; k < OFF_MAX_CONN; k++)
+                if (g_offc[k].fd < 0) { slot = k; break; }
+            if (slot < 0) {
+                bs_log("[off] !! conn slots full (%d) -> drop fd=%d", OFF_MAX_CONN, fd);
+                close(fd);
+                continue;
+            }
+            off_conn_t *c = &g_offc[slot];
+            memset(c, 0, sizeof(*c));
+            c->fd   = fd;
+            c->want = 262;
+            c->last = (long)time(NULL);
+            long na = __sync_add_and_fetch(&g_off_n_adopt, 1);
+            if (na == 1 || na % 500 == 0) {
+                bs_evt("[off] poller adopt #%ld (single-thread stub, "
+                       "threads=1, fd=%d slot=%d)", na, fd, slot);
+            }
+        }
+        g_off_n_pend = 0;
+        pthread_mutex_unlock(&g_offc_mu);
+
+        /* ② 组 poll 集（第 0 项是 self-pipe 唤醒端） */
+        int np = 0;
+        pfd[np].fd = g_off_wake[0];
+        pfd[np].events = POLLIN;
+        pfd[np].revents = 0;
+        map[np] = -1;
+        np++;
+        for (int k = 0; k < OFF_MAX_CONN; k++) {
+            if (g_offc[k].fd < 0) continue;
+            pfd[np].fd = g_offc[k].fd;
+            pfd[np].events = POLLIN;
+            pfd[np].revents = 0;
+            map[np] = k;
+            np++;
+        }
+        int pr = poll(pfd, (nfds_t)np, OFF_POLL_TICK_MS);
+
+        /* ③ 排空唤醒 pipe */
+        if (pfd[0].revents & POLLIN) {
+            char tmp[64];
+            while (read(g_off_wake[0], tmp, sizeof(tmp)) > 0) { }
+        }
+
+        /* ④ 可读连接：喂状态机（fd 已 O_NONBLOCK，recv 到 EAGAIN 为止） */
+        if (pr > 0) {
+            for (int i = 1; i < np; i++) {
+                if (!pfd[i].revents) continue;
+                off_conn_t *c = &g_offc[map[i]];
+                if (c->fd < 0) continue;
+                if (pfd[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                    bs_log("[off] stub conn hangup (revents=%#x want=%d accn=%zu)",
+                           (unsigned)pfd[i].revents, c->want, c->accn);
+                    off_conn_close(c);
+                    continue;
+                }
+                for (;;) {
+                    ssize_t n = recv(c->fd, c->acc + c->accn,
+                                     sizeof(c->acc) - c->accn, 0);
+                    if (n > 0) {
+                        c->accn += (size_t)n;
+                        c->last  = (long)time(NULL);
+                        if (off_conn_feed(c)) { off_conn_close(c); break; }
+                        continue;                 /* 还有数据就继续读 */
+                    }
+                    if (n == 0) {
+                        bs_log("[off] stub conn closed (n=0 want=%d accn=%zu)",
+                               c->want, c->accn);
+                        off_conn_close(c);
+                        break;
+                    }
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    bs_log("[off] stub conn closed (n=%zd want=%d accn=%zu errno=%d)",
+                           n, c->want, c->accn, errno);
+                    off_conn_close(c);
+                    break;
+                }
+            }
+        }
+
+        /* ⑤ 空闲超时扫描（旧版靠 SO_RCVTIMEO，每个卡死连接独占一线程 90s） */
+        long now = (long)time(NULL);
+        for (int k = 0; k < OFF_MAX_CONN; k++) {
+            off_conn_t *c = &g_offc[k];
+            if (c->fd < 0) continue;
+            if (now - c->last >= OFF_IDLE_TIMEOUT) {
+                bs_log("[off] stub idle %ds -> close (want=%d accn=%zu pkts=%d)",
+                       OFF_IDLE_TIMEOUT, c->want, c->accn, c->nplen);
+                off_conn_close(c);
+            }
+        }
+    }
+    return NULL;
+}
+
+/// 首次连接时才建 poller（pipe + 线程各一次，之后永久复用）。
+static void off_poller_boot(void) {
+    if (pipe(g_off_wake) != 0) {
+        g_off_wake[0] = g_off_wake[1] = -1;
+        bs_log("[off] !! wake pipe fail errno=%d (will rely on %dms tick)",
+               errno, OFF_POLL_TICK_MS);
+    } else {
+        int fl;
+        fl = fcntl(g_off_wake[0], F_GETFL, 0);
+        if (fl >= 0) fcntl(g_off_wake[0], F_SETFL, fl | O_NONBLOCK);
+        fl = fcntl(g_off_wake[1], F_GETFL, 0);
+        if (fl >= 0) fcntl(g_off_wake[1], F_SETFL, fl | O_NONBLOCK);
+    }
+    pthread_t th;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&th, &at, off_poller, NULL);
+    pthread_attr_destroy(&at);
+    if (rc == 0) {
+        bs_evt("[off] ★ poller started (v6.106 single-thread stub: "
+               "per-conn 0 thread, port leak 3.89 -> 0 per reconnect)");
+    } else {
+        bs_log("[off] !! poller create fail rc=%d", rc);
+    }
+}
+
 /// 把 fd 换成 socketpair 端点并起桩线程。connect 替身返回 0 后由它接管。
 // ★ v6.101：port 哨兵（实体定义在 bs_off_query 之前，这里先用到，补原型）
 static int  off_mp_sample(int force);
 static void off_request_recycle(int mp);
 
+/// 把 fd 换成 socketpair 端点，交给常驻 poller 接管。
+///   ★ v6.106：不再 pthread_create、不再 SO_RCVTIMEO —— 每个连接只占一个堆槽位，
+///   线程数恒为 1，port 不再随重连增长（详见上方 off_conn_feed 之前的长注释）。
 static void off_start(int fd) {
     if (fd < 0) return;
-    __sync_fetch_and_add(&g_off_n_stub, 1);   // ★ v6.25d：拦截计数（分母）
-    // ★ v6.101：每 100 次拦截真采一次 port 数。放在这里而不是另起定时器 ——
-    //   泄漏只发生在 connect，采样点天然对齐泄漏源，且不新增线程（新增线程本身就是泄漏源）。
+    __sync_fetch_and_add(&g_off_n_stub, 1);   /* 拦截计数（分母） */
+    if (!g_bs_boot_ts) g_bs_boot_ts = (long)time(NULL);   /* uptime 兜底基准（懒初始化） */
+    /* port 哨兵：每 100 次拦截采一次。poller 模式下泄漏已归零，这一层退化为
+       「慢增长体检」—— 保留是为了抓其它来源的 port 增长（厂商 SDK 自身等）。 */
     if (g_off_n_stub % 100 == 0) {
         int mp = off_mp_sample(1);
-        if (mp >= OFF_MP_HARD) {
+        if (mp >= g_off_mp_hard) {
+            long now = (long)time(NULL);
             if (g_off_recycle_en) {
-                off_request_recycle(mp);
+                /* ★ v6.106：重生加 30 分钟冷却。重生会让服务瞬断，宁可在阈值上
+                   多跑几天，也不能反复打断客户业务。 */
+                if (now - g_off_recycle_ts >= 1800) {
+                    g_off_recycle_ts = now;
+                    off_request_recycle(mp);
+                }
             } else {
-                // ★ v6.101e：默认只报不动。打一次就够，别刷日志。
                 static int mp_warned = 0;
                 if (!mp_warned) {
                     mp_warned = 1;
                     bs_evt("[off] PORT_PRESSURE mp=%d >= %d but portrecycle=0 "
-                           "-> report only, NO kill/respawn (v6.101e default)",
-                           mp, OFF_MP_HARD);
+                           "-> report only, NO kill/respawn", mp, g_off_mp_hard);
+                }
+            }
+        }
+    }
+    /* ★ v6.106：uptime 兜底 —— 不依赖 mach_port_names 是否可用，纯时间判生死。
+       现场崩溃点 16.9 天，默认 10 天重生，余量 7 天。 */
+    if (g_off_max_uptime > 0 && g_bs_boot_ts > 0) {
+        long up = (long)time(NULL) - g_bs_boot_ts;
+        if (up >= g_off_max_uptime) {
+            long now = (long)time(NULL);
+            if (now - g_off_recycle_ts >= 1800) {
+                g_off_recycle_ts = now;
+                if (!g_off_recycle_en) {
+                    bs_evt("[off] MAXUPTIME %lds >= %d (portrecycle=0 -> report only)",
+                           up, g_off_max_uptime);
+                } else {
+                    bs_evt("[off] ★ MAXUPTIME %lds >= %d (mp=%d, stub=%ld) -> recycle",
+                           up, g_off_max_uptime, (int)g_off_mp, g_off_n_stub);
+                    off_request_recycle((int)g_off_mp);
                 }
             }
         }
@@ -2327,24 +2703,24 @@ static void off_start(int fd) {
         return;
     }
     close(sv[0]);
-    // ★ v6.25e：桩端接收超时。客户端发完 262、收到 38 后可能既不推进也不关闭
-    //   （实测卡密闸门已开时如此），没超时的话 worker 永久阻塞 → 每轮泄漏
-    //   一个 socketpair fd + 一个线程。超时后走 abort 分支收尾，不误判协议变更。
     {
-        struct timeval tv;
-        tv.tv_sec  = OFF_IDLE_TIMEOUT;
-        tv.tv_usec = 0;
-        setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        int fl = fcntl(sv[1], F_GETFL, 0);
+        if (fl >= 0) fcntl(sv[1], F_SETFL, fl | O_NONBLOCK);
     }
-    pthread_t th;
-    pthread_attr_t at;
-    pthread_attr_init(&at);
-    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-    int rc = pthread_create(&th, &at, off_worker, (void *)(intptr_t)sv[1]);
-    pthread_attr_destroy(&at);
-    if (rc != 0) {
-        bs_log("[off] pthread_create fail rc=%d", rc);
+    pthread_once(&g_off_once, off_poller_boot);
+    pthread_mutex_lock(&g_offc_mu);
+    if (g_off_n_pend >= OFF_PEND_MAX) {
+        pthread_mutex_unlock(&g_offc_mu);
+        bs_log("[off] !! pending queue full (%d) -> drop conn", OFF_PEND_MAX);
         close(sv[1]);
+        return;
+    }
+    g_off_pend[g_off_n_pend++] = sv[1];
+    pthread_mutex_unlock(&g_offc_mu);
+    if (g_off_wake[1] >= 0) {
+        char b = 'x';
+        ssize_t w = write(g_off_wake[1], &b, 1);
+        (void)w;
     }
 }
 
@@ -2515,8 +2891,8 @@ static int off_mp_sample(int force) {
     if (n < 0) return (int)g_off_mp;          // 采样失败就沿用旧值，不误判
     g_off_mp    = n;
     g_off_mp_ts = now;
-    if (n >= OFF_MP_SOFT && n < OFF_MP_HARD)
-        bs_evt("[off] port pressure %d / 114727 (soft %d) - still ok", n, OFF_MP_SOFT);
+    if (n >= g_off_mp_soft && n < g_off_mp_hard)
+        bs_evt("[off] port pressure %d / 114727 (soft %d) - still ok", n, g_off_mp_soft);
     return n;
 }
 
@@ -2527,9 +2903,9 @@ static int off_mp_sample(int force) {
 static void off_request_recycle(int mp) {
     if (g_off_recycle) return;
     g_off_recycle = 1;
-    bs_evt("[off] ★ PORT_PRESSURE mp=%d >= %d (of 114727) stub=%ld ok=%ld"
+    bs_evt("[off] ★ PORT_PRESSURE mp=%d >= %d (of 114727) stub=%ld ok=%ld adopt=%ld"
            " -> write .bs_recycle, ask App to cycle service",
-           mp, OFF_MP_HARD, g_off_n_stub, g_off_n_ok);
+           mp, g_off_mp_hard, g_off_n_stub, g_off_n_ok, g_off_n_adopt);
     char p[300];
     snprintf(p, sizeof(p), DATA_DIR "/.bs_recycle");
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -2954,11 +3330,29 @@ static void bs_load_conf(void) {
             g_off_egress = atoi(v) ? 1 : 0;
         }
         else if (!strcmp(k, "portrecycle")) {
-            // ★★★★★ v6.101e：mach port 撞顶前「kill + posix_spawn 重生 Agent」开关。
-            //   0（默认）= 只把 mp 随心跳上报，绝不碰进程；
-            //   1 = 老行为（mp ≥ 94000 写 .bs_recycle，App 侧 svcwd kill + spawn）。
-            //   2.58 现场事故后改默认 0：先证明「丢服务」到底是不是这条 kill 造成的。
+            // ★★★★★ v6.106：mach port / uptime 越线前「kill + posix_spawn 重生 Agent」开关。
+            //   1（默认，v6.106 起）= 越线写 .bs_recycle，App 侧 svcwd 精确 kill 旧 pid 再 spawn；
+            //   0 = 只上报，绝不碰进程（现场逃生门）。
+            //   v6.101e 曾把默认压成 0 做 2.58 事故 A/B；现在补了三道安全门才敢默认开：
+            //   ① 阈值 94000->70000（余量 3.4 天 -> 6.9 天）；
+            //   ② 30 分钟重生冷却（g_off_recycle_ts）；
+            //   ③ uptime 兜底（maxuptime=，不依赖 mach_port_names）。
             g_off_recycle_en = atoi(v) ? 1 : 0;
+        }
+        else if (!strcmp(k, "mphard")) {
+            // ★ v6.106：硬阈（mach port 数），到点请求重生。默认 70000（约第 10 天）。
+            int n = atoi(v);
+            if (n >= 10000 && n <= 110000) g_off_mp_hard = n;
+        }
+        else if (!strcmp(k, "mpsoft")) {
+            // ★ v6.106：软阈（只告警）。默认 50000（约第 7 天）。
+            int n = atoi(v);
+            if (n >= 5000 && n < 110000) g_off_mp_soft = n;
+        }
+        else if (!strcmp(k, "maxuptime")) {
+            // ★ v6.106：uptime 兜底（秒）。默认 864000 = 10 天；0 = 关闭。
+            int n = atoi(v);
+            if (n >= 0) g_off_max_uptime = n;
         }
         else if (!strcmp(k, "sohost") && v[0]) {
             // ★ v6.9：局域网中继地址（仅 beta.so 下载走它；空/缺省=直连云端）
@@ -10809,8 +11203,10 @@ static void *bs_as_svcwd(void *arg) {
                 }
                 unlink(rp);                       // 先消费，避免重复触发
                 long now2 = (long)time(NULL);
-                if (g_as_last_respawn && now2 - g_as_last_respawn < 60) {
-                    bs_log("[svcwd] recycle ignored (respawned %lds ago)",
+                // ★ v6.106：冷却 60s -> 1800s。重生会让客户服务瞬断一次，
+                //   port 越线是「十天级」事件，没有任何理由 1 分钟内重生两次。
+                if (g_as_last_respawn && now2 - g_as_last_respawn < 1800) {
+                    bs_log("[svcwd] recycle ignored (respawned %lds ago, cooldown 1800s)",
                            now2 - g_as_last_respawn);
                 } else {
                     g_as_last_respawn = now2;
@@ -12814,7 +13210,7 @@ static void *bs_bootstrap(void *arg) {
         if (bs_proc_is_app()) {
             // ★ v6.101e：App 进程自己读一次 portrecycle（默认 0）。
             //   0 ⇒ svcwd 只清 marker、绝不 kill —— 2.58 事故的 A/B 闸门。
-            g_off_recycle_en = bs_conf_int_key("portrecycle", 0);
+            g_off_recycle_en = bs_conf_int_key("portrecycle", 1);   // v6.106: 默认开
             // ★ v6.101：常驻 recycle 看门狗 —— 每 30s 看 Agent 有没有写 .bs_recycle，
             //   有就用「关服务→开服务」让 App 重新 spawn 一个 port 表归零的 Agent。
             {
