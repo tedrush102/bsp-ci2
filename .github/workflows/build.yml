@@ -504,7 +504,10 @@ jobs:
           strings bs_unlock.dylib | grep -q "was stall ofn=%d" || (echo "MISSING cross-process recovery event" && exit 1)
           strings bs_unlock.dylib | grep -q "hb carries of=stall" || (echo "MISSING live of/ofn recompute" && exit 1)
           strings bs_unlock.dylib | grep -q "consecutive protocol errors" || (echo "MISSING protocol stall alarm" && exit 1)
-          strings bs_unlock.dylib | grep -q "stub idle %ds -> close" || (echo "MISSING stub idle timeout" && exit 1)
+          # ★ v6.107：空闲关闭的日志从 %ds 变成 %lds（rk_sent 之后按 1h 硬上限兜底），
+          #   原来死的静态函数 off_worker（%ds 那版）在 -O2 下已被整函数丢弃，
+          #   所以只断言活路径的 poller 版本；%l?d 兼容两种写法，避免下次又断。
+          strings bs_unlock.dylib | grep -qE "stub idle %l?ds -> close" || (echo "MISSING stub idle timeout" && exit 1)
           strings bs_unlock.dylib | grep -q ".bs_off_state" || (echo "MISSING cross-process stall state" && exit 1)
           strings bs_unlock.dylib | grep -q "recovered: accepted again after" || (echo "MISSING stall recovery" && exit 1)
           strings bs_unlock.dylib | grep -q "of=%s&ofn=%d" || (echo "MISSING of/ofn hb param" && exit 1)
