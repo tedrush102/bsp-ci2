@@ -1136,9 +1136,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.107bp"
+  #define BS_DYLIB_VER     "v6.108p"
 #else
-  #define BS_DYLIB_VER     "v6.107b"
+  #define BS_DYLIB_VER     "v6.108"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -1788,6 +1788,14 @@ static volatile int  g_off_repkey_en   = 0;      // conf: offrepkey=
 static volatile long g_off_n_rk        = 0;      // 成功发出的 rep key 包数
 static volatile long g_off_n_rk_skip   = 0;      // 因字典为空而放弃的次数（必须为 0 才好）
 static volatile int  g_off_rk_conf     = 0;      // 1 = 已经惰性读过一次 conf
+// ★★★★★ v6.108（12-13 .219 实测 + 反汇编）：rep key **不能在 ack 之后立刻发**。
+//   厂商 bb_L0WLJCTI4I = recv(fd,buf,1024) -> 追加 acc -> %16 校验 -> 逐块 AES-ECB
+//   -> *(u32*)acc 必须 == acc.len。它一次 recv 能吃 1024 字节，v6.107 把 80B ack
+//   与 304B rep key 连着发（~1ms）⇒ 厂商一次读走 384B ⇒ 80 != 384 ⇒ return 1，
+//   而重试分支不清 acc ⇒ 真正等 rep key 的那次 recv 阻塞 30s ⇒ 失败。
+//   现场形态：每轮 262/208/16 -> 我们回 80+304 -> 厂商 30s 零字节 -> 关闭。
+//   修法：ack 立刻发，rep key 挂到 poller 到期队列，延迟 1000ms 再发。
+static volatile int  g_off_rk_delay_ms = 1000;   // conf: offrepkeydelay=（ms，0=立即，上限 30000）
 static volatile long g_off_n_adopt    = 0;       // 累计被 poller 接管的连接数
 #define OFF_MP_TTL      300                 // 采样最短间隔（秒），避免频繁 mach_port_names
 
@@ -2369,6 +2377,7 @@ typedef struct {
     int      rk_sent;            /* ★ v6.107: 1 = rep key 已发，连接转入静默保持 */
     long     rk_ts;
     long     last;               /* 最近一次收到字节的时刻（空闲超时用） */
+    long     rk_due_ms;          /* ★ v6.108: rep key 推迟到期时刻（单调 ms），0=不在队列 */
 } off_conn_t;
 
 static off_conn_t      g_offc[OFF_MAX_CONN];
@@ -2425,6 +2434,13 @@ static int off_write_all(int fd, const uint8_t *b, size_t n) {
     return 0;
 }
 
+/* ★ v6.108：单调毫秒时钟（不能和 time(NULL) 混用；只用于 rep key 到期判定） */
+static long off_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (long)ts.tv_sec * 1000L + (long)(ts.tv_nsec / 1000000L);
+}
+
 static int off_send_repkey(off_conn_t *c) {
     if (!g_off_repkey_en && !g_off_rk_conf) {
         /* ★ v6.107b（.219 现场实证 v6.101f 同款坑）：App 进程**不跑 bs_load_conf()**，
@@ -2433,7 +2449,12 @@ static int off_send_repkey(off_conn_t *c) {
            只读一次（g_off_rk_conf 落位），不增加每连接开销。 */
         g_off_rk_conf   = 1;
         g_off_repkey_en = bs_conf_int_key("offrepkey", 0);
-        bs_log("[off] offrepkey lazy-conf = %d (App-side, g_off_repkey_en)", g_off_repkey_en);
+        int dm = bs_conf_int_key("offrepkeydelay", 1000);
+        if (dm < 0)     dm = 0;
+        if (dm > 30000) dm = 30000;
+        g_off_rk_delay_ms = dm;
+        bs_log("[off] offrepkey lazy-conf = %d (App-side, g_off_repkey_en), delay=%dms",
+               g_off_repkey_en, g_off_rk_delay_ms);
     }
     if (!g_off_repkey_en)  return 0;
     if (c->fd < 0 || c->rk_sent) return 0;
@@ -2586,7 +2607,11 @@ static int off_conn_feed(off_conn_t *c) {
                     }
                 }
                 bs_log("[off] #%d 16 = accepted, vendor chain fully bypassed", c->round);
-                off_send_repkey(c);       /* ★ v6.107：就地把 state14 要的包补上 */
+                /* ★★★★★ v6.108：只排期，**不就地发**。就地发会与上面那 80 字节 ack
+                   被厂商同一次 recv 吃掉（384B），校验 *(u32*)=80 != 384 -> 重试，
+                   acc 又不清空 -> rep key 的读空等 30s -> `recv rep key failed!`。 */
+                if (!c->rk_due_ms)
+                    c->rk_due_ms = off_now_ms() + (long)g_off_rk_delay_ms;
                 c->want = 262;
             }
             memmove(c->acc, c->acc + plen, c->accn - plen);
@@ -2736,7 +2761,20 @@ static void *off_poller(void *arg) {
             }
         }
 
-        /* ⑤ 空闲超时扫描（旧版靠 SO_RCVTIMEO，每个卡死连接独占一线程 90s） */
+        /* ⑤ ★ v6.108：到期的 rep key 补发（必须晚于 ack 被读走，见 accepted 分支注释） */
+        {
+            long nowms = off_now_ms();
+            for (int k = 0; k < OFF_MAX_CONN; k++) {
+                off_conn_t *c = &g_offc[k];
+                if (c->fd < 0 || c->rk_sent || !c->rk_due_ms) continue;
+                if (nowms >= c->rk_due_ms) {
+                    c->rk_due_ms = 0;
+                    off_send_repkey(c);
+                }
+            }
+        }
+
+        /* ⑥ 空闲超时扫描（旧版靠 SO_RCVTIMEO，每个卡死连接独占一线程 90s） */
         long now = (long)time(NULL);
         for (int k = 0; k < OFF_MAX_CONN; k++) {
             off_conn_t *c = &g_offc[k];
@@ -2781,8 +2819,9 @@ static void off_poller_boot(void) {
     int rc = pthread_create(&th, &at, off_poller, NULL);
     pthread_attr_destroy(&at);
     if (rc == 0) {
-        bs_evt("[off] ★ poller started (v6.107 single-thread stub: "
-               "per-conn 0 thread; residual leak is vendor-side per socket)");
+        bs_evt("[off] ★ poller started (v6.108 single-thread stub: "
+               "per-conn 0 thread; residual leak is vendor-side per socket; "
+               "repkey deferred)");
     } else {
         bs_log("[off] !! poller create fail rc=%d", rc);
     }
@@ -3515,6 +3554,14 @@ static void bs_load_conf(void) {
             // ★ v6.107：合成 rep key 应答（默认关）。1 = 把段级 key 全表回推给厂商，
             //   让 state14 成功 -> 连接转入心跳保持 -> 52s 重连风暴消失。
             g_off_repkey_en = atoi(v) ? 1 : 0;
+        }
+        else if (!strcmp(k, "offrepkeydelay")) {
+            // ★ v6.108：rep key 延后毫秒数（默认 1000）。0 = 立即（会与 ack 粘包，
+            //   实测必然触发 `recv rep key failed!`，仅供对照实验）。
+            int dm = atoi(v);
+            if (dm < 0)     dm = 0;
+            if (dm > 30000) dm = 30000;
+            g_off_rk_delay_ms = dm;
         }
         else if (!strcmp(k, "sohost") && v[0]) {
             // ★ v6.9：局域网中继地址（仅 beta.so 下载走它；空/缺省=直连云端）
