@@ -1136,9 +1136,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.111p"
+  #define BS_DYLIB_VER     "v6.112p"
 #else
-  #define BS_DYLIB_VER     "v6.111"
+  #define BS_DYLIB_VER     "v6.112"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -1783,8 +1783,9 @@ static volatile int  g_off_max_uptime = 864000;  // 10 天（conf: maxuptime=）
 //   动机：v6.106 实测只把端口泄漏 3.16 → 2.80/轮，没归零。残留是**厂商每轮自建
 //         server1/2/3 三个 socket** 造成的，stub 侧无从下手。唯一归零手段 =
 //         让连接别断（详见 .workbuddy/memory/2026-12-13.md 的协议还原）。
-//   默认 0：线上 750 台零影响，先在 .219 单机验证再谈灰度。
-static volatile int  g_off_repkey_en   = 0;      // conf: offrepkey=
+//   ★ v6.112（12-13）：.219 稳态 13.5min / 9 拍心跳 / 端口恒 134 已验证干净，
+//     默认值改为 1（开箱即生效，不必逐台改 conf）。conf 写 offrepkey=0 可关。
+static volatile int  g_off_repkey_en   = 1;      // conf: offrepkey=（默认开）
 static volatile long g_off_n_rk        = 0;      // 成功发出的 rep key 包数
 static volatile long g_off_n_rk_skip   = 0;      // 因字典为空而放弃的次数（必须为 0 才好）
 static volatile int  g_off_rk_conf     = 0;      // 1 = 已经惰性读过一次 conf
@@ -1816,8 +1817,8 @@ static volatile int  g_off_rk_iv      = 1;
 //   所以我们**只回 type 0**：不覆盖到期时间、不触发升级、不碰版本。
 //   预期效果：厂商自己把「已授权」写进 g_agent_auth_state -> 回 state5 -> 继续 91s 心跳
 //   -> 连接常驻 -> 52s 重连风暴与随之而来的 mach port 泄漏一起归零。
-//   ★ 未经单机验证不准默认开（与 offrepkey 同规）。
-static volatile int  g_off_hb_en       = 0;      // conf: offhb=
+//   ★ v6.112（12-13）：同 offrepkey，.219 已验证，默认值改为 1；conf offhb=0 可关。
+static volatile int  g_off_hb_en       = 1;      // conf: offhb=（默认开）
 static volatile int  g_off_hb_conf     = 0;      // 1 = 已惰性读过一次 conf
 static volatile int  g_off_hb_delay_ms = 2000;   // conf: offhbdelay=（ms，上限 30000）
 static volatile int  g_off_hb_authval  = 0;      // conf: offhbauth=（0=已授权[默认] 1=未授权）
@@ -2476,13 +2477,16 @@ static long off_now_ms(void) {
 }
 
 static int off_send_repkey(off_conn_t *c) {
-    if (!g_off_repkey_en && !g_off_rk_conf) {
+    if (!g_off_rk_conf) {
         /* ★ v6.107b（.219 现场实证 v6.101f 同款坑）：App 进程**不跑 bs_load_conf()**，
-           而桩恰恰跑在 App 侧 —— 全局 g_off_repkey_en 永远是编译期默认 0，
-           写在 conf 里的 offrepkey=1 根本不会被读到。这里一次性直接读文件，
-           只读一次（g_off_rk_conf 落位），不增加每连接开销。 */
+           而桩恰恰跑在 App 侧 —— 全局 g_off_repkey_en 只会是编译期默认值，
+           写在 conf 里的 offrepkey=0 根本不会被读到。这里一次性直接读文件，
+           只读一次（g_off_rk_conf 落位），不增加每连接开销。
+           ★ v6.112：判据从 `!en && !conf` 改为只看 `!conf` —— 默认改成 1 之后，
+             若仍带 `!en`，则首次调用 `!1`=假 ⇒ 永不读 conf ⇒ conf 无法关闭，
+             是个真 bug。 */
         g_off_rk_conf   = 1;
-        g_off_repkey_en = bs_conf_int_key("offrepkey", 0);
+        g_off_repkey_en = bs_conf_int_key("offrepkey", 1);
         int dm = bs_conf_int_key("offrepkeydelay", 1000);
         if (dm < 0)     dm = 0;
         if (dm > 30000) dm = 30000;
@@ -2580,10 +2584,11 @@ static int off_send_repkey(off_conn_t *c) {
 ///     [0..3] total_len=16  [4..5] type=0x0003(不校验，沿用实测)
 ///     [6..9] payload_len=4 [10..11] sub_len=4 [12] type=0 [13] authval
 static int off_send_hb(off_conn_t *c) {
-    if (!g_off_hb_en && !g_off_hb_conf) {
-        /* 同 v6.107b 的坑：App 进程不跑 bs_load_conf()，conf 里的开关只有惰性读才生效 */
+    if (!g_off_hb_conf) {
+        /* 同 v6.107b 的坑：App 进程不跑 bs_load_conf()，conf 里的开关只有惰性读才生效。
+           ★ v6.112：判据同样从 `!en && !conf` 改成只看 `!conf`（默认 1 后才会读 conf）。 */
         g_off_hb_conf     = 1;
-        g_off_hb_en       = bs_conf_int_key("offhb", 0);
+        g_off_hb_en       = bs_conf_int_key("offhb", 1);
         int dm = bs_conf_int_key("offhbdelay", 2000);
         if (dm < 0)     dm = 0;
         if (dm > 30000) dm = 30000;

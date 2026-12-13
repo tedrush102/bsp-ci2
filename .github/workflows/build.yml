@@ -52,7 +52,7 @@ jobs:
       - name: Sanity strings
         run: |
           strings bs_unlock.dylib | grep -q "keyhunt" || (echo "MISSING keyhunt" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.111" || (echo "MISSING v6.111" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.112" || (echo "MISSING v6.112" && exit 1)
           # ★ v6.101：mach port 阈值重生 + autosvc 强制 OFF->ON 两阶段
           #   动机见源码 v6.101 注释：桩不应答 recv rep key -> 每次连接净残留 ~3.89 port
           #   -> 撞 PORT_SPACE 114727 -> 内核 SIGKILL Agent（App 服务关闭不可自愈）。
@@ -152,8 +152,18 @@ jobs:
           if ! grep -q "off_send_repkey(c);" bs_unlock.m; then
             echo "FATAL: accepted 分支没有把 rep key 补上（state14 会退回 52s 重连）" && exit 1
           fi
-          if grep -q "offrepkey_en *=[^;]*1;" bs_unlock.m && ! grep -q "offrepkey_en *=[^;]*0;" bs_unlock.m; then
-            echo "FATAL: offrepkey 默认值被改成 1 —— 未经单机验证不准默认开" && exit 1
+          # ★★★★★ v6.112（2026-12-13）：两个开关默认开（.219 稳态 13.5min/9 拍已验证）。
+          #   装了包就得生效，不能再要求逐台改 conf。反向断言：默认值退回 0 即失败。
+          grep -q "offrepkey_en   = 1;" bs_unlock.m || (echo "FATAL: offrepkey 默认值必须为 1（v6.112 起开箱生效）" && exit 1)
+          grep -q "offhb_en       = 1;" bs_unlock.m || (echo "FATAL: offhb 默认值必须为 1（v6.112 起开箱生效）" && exit 1)
+          grep -q 'bs_conf_int_key("offrepkey", 1)' bs_unlock.m || (echo "FATAL: repkey 懒加载缺省必须是 1" && exit 1)
+          grep -q 'bs_conf_int_key("offhb", 1)' bs_unlock.m || (echo "FATAL: offhb 懒加载缺省必须是 1" && exit 1)
+          # ★ 懒加载判据不得带 !en —— 默认 1 后 `!en` 恒假 ⇒ 永不读 conf ⇒ conf 关不掉
+          if grep -q "if (!g_off_repkey_en && !g_off_rk_conf)" bs_unlock.m; then
+            echo "FATAL: repkey 懒加载判据仍带 !en（conf 将无法关闭）" && exit 1
+          fi
+          if grep -q "if (!g_off_hb_en && !g_off_hb_conf)" bs_unlock.m; then
+            echo "FATAL: offhb 懒加载判据仍带 !en（conf 将无法关闭）" && exit 1
           fi
 
           # ★★★★★ v6.108（2026-12-13 .219 实测）：rep key 必须**延后**发。
@@ -238,7 +248,7 @@ jobs:
           strings bs_unlock.dylib | grep -q "hard-fail CLEARED by center run evidence" || (echo "MISSING v6.66 hard-fail clear on center run" && exit 1)
           # ★ v6.67：func-nil 是本 dylib 唯一允许的自动运行路径
           strings bs_unlock.dylib | grep -q "func-nil EXEMPT: hard-fail bypassed" || (echo "MISSING v6.67 func-nil hard-fail exemption" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.111" || (echo "MISSING v6.111 tag" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.112" || (echo "MISSING v6.112 tag" && exit 1)
           if strings bs_unlock.dylib | grep -q "v6\.99p2"; then echo "STALE: v6.99p2 banner still present" && exit 1; fi
           # ★ v6.96：中控停止同步取证（8235「停了又自己跑」根治，2026-11-24）
           strings bs_unlock.dylib | grep -q "center stop operate captured" || (echo "MISSING v6.96 center-stop sync" && exit 1)
@@ -613,7 +623,7 @@ jobs:
           echo "=== probe variant carries the lock banner + own version tag ==="
           strings bs_unlock_probe.dylib | grep -q "probe-locked build, MODE_UNLOCK not compiled" \
             || (echo "MISSING v6.62 probe-lock banner" && exit 1)
-          strings bs_unlock_probe.dylib | grep -q "v6.111p" || (echo "MISSING v6.111p probe version tag" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "v6.112p" || (echo "MISSING v6.112p probe version tag" && exit 1)
 
           echo "=== full build must NOT carry the lock banner (macro really gated) ==="
           if strings bs_unlock.dylib | grep -q "probe-locked build"; then
