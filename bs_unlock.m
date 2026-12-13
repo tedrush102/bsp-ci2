@@ -1136,9 +1136,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.110p"
+  #define BS_DYLIB_VER     "v6.111p"
 #else
-  #define BS_DYLIB_VER     "v6.110"
+  #define BS_DYLIB_VER     "v6.111"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -2408,7 +2408,9 @@ typedef struct {
     uint8_t  carry[16];          /* ★ v6.109: 上一条已发密文的最后 16 字节（下一包的 CBC IV） */
     int      has_carry;
     long     hb_due_ms;          /* ★ v6.110: 心跳回包到期时刻（单调 ms），0=不在队列 */
-    int      hb_sent;            /* ★ v6.110: 已发过心跳回包（每连接一次） */
+    int      hb_sent;            /* ★ v6.110: 已发过心跳回包（>0 = 发过） */
+    int      hb_n;               /* ★ v6.111: 本连接已回的心跳包数（按心跳逐次回） */
+    long     hb_ts;              /* ★ v6.111: 最近一次回心跳的时刻（秒，节流用） */
     int      rk_nlog;            /* ★ v6.110: rkpost 观测已记录条数（上限 4） */
 } off_conn_t;
 
@@ -2592,7 +2594,16 @@ static int off_send_hb(off_conn_t *c) {
     }
     if (!g_off_hb_en)  return 0;
     if (c->fd < 0 || !c->rk_sent) return 0;
-    if (c->hb_sent)    return 0;
+    /* ★★★★★ v6.111：不能再是「每连接一次」。
+       .219 实证：第一个心跳回包被厂商吃下（05:02:03 心跳 -> 05:03:04 正常
+       agent run script，中间无 failed），但第二次（05:04:04）我们 hb_sent=1
+       不再回 -> 17s 后 `recv rep heart failed!` -> 断连重来。
+       厂商 auth 通道是「发一拍心跳、读一拍回包」的循环，必须逐拍应答。
+       用 3s 节流挡住同一次心跳被多包触发（避免连发两包把厂商的
+       CBC 流切成 32 字节 -> 又撞长度校验），上限 32 拍防死循环。 */
+    if (c->hb_n >= 32) return 0;
+    if (c->hb_ts && (long)time(NULL) - c->hb_ts < 3) return 0;
+    if (c->hb_n < 0)   return 0;
     if (!(c->ck[0] | c->ck[1] | c->ck[2] | c->ck[3])) {
         __sync_fetch_and_add(&g_off_n_hb_skip, 1);
         bs_log("[off] hb skip: no session key (fd=%d)", c->fd);
@@ -2624,9 +2635,12 @@ static int off_send_hb(off_conn_t *c) {
     memcpy(c->carry, ct + sizeof(ct) - 16, 16);
     c->has_carry = 1;
     c->hb_sent   = 1;
+    c->hb_n     += 1;
+    c->hb_ts     = (long)time(NULL);
+    c->hb_due_ms = 0;
     __sync_fetch_and_add(&g_off_n_hb, 1);
-    bs_evt("[off] ★ hb sent (type0 auth=%d total=16 iv=%s) -> 厂商应落 state5 继续心跳",
-           g_off_hb_authval, carried ? "carry" : "md5");
+    bs_evt("[off] ★ hb sent #%d (type0 auth=%d total=16 iv=%s) -> 厂商 state6 读它，回 state5",
+           c->hb_n, g_off_hb_authval, carried ? "carry" : "md5");
     return 1;
 }
 
@@ -2891,6 +2905,12 @@ static void *off_poller(void *arg) {
                                        c->acc[0], c->acc[1], c->acc[2], c->acc[3],
                                        pl, n1, n2);
                             }
+                            /* ★ v6.111：厂商每发一拍心跳都要一个回包。这里每收到
+                               新字节就重新排一次（3s 节流由 off_send_hb 兜住），
+                               排队发送还能避免和上一拍回包粘成 32 字节。 */
+                            if (c->hb_n < 32 &&
+                                (!c->hb_ts || (long)time(NULL) - c->hb_ts >= 3))
+                                c->hb_due_ms = off_now_ms() + (long)g_off_hb_delay_ms;
                             c->accn = 0;
                             continue;
                         }
@@ -2929,7 +2949,7 @@ static void *off_poller(void *arg) {
             long nowms = off_now_ms();
             for (int k = 0; k < OFF_MAX_CONN; k++) {
                 off_conn_t *c = &g_offc[k];
-                if (c->fd < 0 || !c->rk_sent || c->hb_sent || !c->hb_due_ms) continue;
+                if (c->fd < 0 || !c->rk_sent || c->hb_n >= 32 || !c->hb_due_ms) continue;
                 if (nowms >= c->hb_due_ms) {
                     c->hb_due_ms = 0;
                     off_send_hb(c);
@@ -2984,7 +3004,7 @@ static void off_poller_boot(void) {
     if (rc == 0) {
         bs_evt("[off] ★ poller started (v6.109 single-thread stub: "
                "per-conn 0 thread; residual leak is vendor-side per socket; "
-               "repkey deferred + cbc carry)");
+               "repkey deferred + cbc carry + hb reply per beat)");
     } else {
         bs_log("[off] !! poller create fail rc=%d", rc);
     }
