@@ -176,7 +176,8 @@ jobs:
           # ★★★★★ v6.110：心跳回包（单个 type0 子帧）+ rkpost 观测 + 修 use-after-free
           #   state5 `_bb_2JX4FZ48KJ` 发心跳 -> state6 `_bb_ZXBDWUMM1Y` 读回包，
           #   子帧 = [u16 sub_len(含3B头)][u8 type][data]；type0 的 data[0]==0 = 已授权。
-          strings bs_unlock.dylib | grep -q "off_send_hb" || (echo "MISSING v6.110 hb sender" && exit 1)
+          strings bs_unlock.dylib | grep -q "hb skip: no session key" || (echo "MISSING v6.110 hb sender" && exit 1)
+          strings bs_unlock.dylib | grep -q "offhb lazy-conf" || (echo "MISSING v6.110 hb lazy conf log" && exit 1)
           strings bs_unlock.dylib | grep -q "offhb" || (echo "MISSING v6.110 offhb conf key" && exit 1)
           strings bs_unlock.dylib | grep -q "offhbdelay" || (echo "MISSING v6.110 offhbdelay conf key" && exit 1)
           strings bs_unlock.dylib | grep -q "offhbauth" || (echo "MISSING v6.110 offhbauth conf key" && exit 1)
