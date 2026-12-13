@@ -154,8 +154,10 @@ jobs:
           fi
           # ★★★★★ v6.112（2026-12-13）：两个开关默认开（.219 稳态 13.5min/9 拍已验证）。
           #   装了包就得生效，不能再要求逐台改 conf。反向断言：默认值退回 0 即失败。
-          grep -q "offrepkey_en   = 1;" bs_unlock.m || (echo "FATAL: offrepkey 默认值必须为 1（v6.112 起开箱生效）" && exit 1)
-          grep -q "offhb_en       = 1;" bs_unlock.m || (echo "FATAL: offhb 默认值必须为 1（v6.112 起开箱生效）" && exit 1)
+          # ★ 注意变量名是 g_off_repkey_en / g_off_hb_en（off_ 与 hb_ 之间有下划线）。
+          #   旧断言写成 "offrepkey_en *=[^;]*0;" 少了那个下划线、永不匹配，因此一直是假通过。
+          grep -q "g_off_repkey_en   = 1;" bs_unlock.m || (echo "FATAL: offrepkey 默认值必须为 1（v6.112 起开箱生效）" && exit 1)
+          grep -q "g_off_hb_en       = 1;" bs_unlock.m || (echo "FATAL: offhb 默认值必须为 1（v6.112 起开箱生效）" && exit 1)
           grep -q 'bs_conf_int_key("offrepkey", 1)' bs_unlock.m || (echo "FATAL: repkey 懒加载缺省必须是 1" && exit 1)
           grep -q 'bs_conf_int_key("offhb", 1)' bs_unlock.m || (echo "FATAL: offhb 懒加载缺省必须是 1" && exit 1)
           # ★ 懒加载判据不得带 !en —— 默认 1 后 `!en` 恒假 ⇒ 永不读 conf ⇒ conf 关不掉
