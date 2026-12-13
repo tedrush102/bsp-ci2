@@ -169,7 +169,7 @@ jobs:
           strings bs_unlock.dylib | grep -q "hard-fail CLEARED by center run evidence" || (echo "MISSING v6.66 hard-fail clear on center run" && exit 1)
           # ★ v6.67：func-nil 是本 dylib 唯一允许的自动运行路径
           strings bs_unlock.dylib | grep -q "func-nil EXEMPT: hard-fail bypassed" || (echo "MISSING v6.67 func-nil hard-fail exemption" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.105" || (echo "MISSING v6.105 tag" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.106" || (echo "MISSING v6.106 tag" && exit 1)
           if strings bs_unlock.dylib | grep -q "v6\.99p2"; then echo "STALE: v6.99p2 banner still present" && exit 1; fi
           # ★ v6.96：中控停止同步取证（8235「停了又自己跑」根治，2026-11-24）
           strings bs_unlock.dylib | grep -q "center stop operate captured" || (echo "MISSING v6.96 center-stop sync" && exit 1)
@@ -541,7 +541,7 @@ jobs:
           echo "=== probe variant carries the lock banner + own version tag ==="
           strings bs_unlock_probe.dylib | grep -q "probe-locked build, MODE_UNLOCK not compiled" \
             || (echo "MISSING v6.62 probe-lock banner" && exit 1)
-          strings bs_unlock_probe.dylib | grep -q "v6.105p" || (echo "MISSING v6.105p probe version tag" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "v6.106p" || (echo "MISSING v6.106p probe version tag" && exit 1)
 
           echo "=== full build must NOT carry the lock banner (macro really gated) ==="
           if strings bs_unlock.dylib | grep -q "probe-locked build"; then
