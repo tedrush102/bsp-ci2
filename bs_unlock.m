@@ -2475,6 +2475,11 @@ static int off_conn_feed(off_conn_t *c) {
 /// 关连接：先打完 conn pkts 汇总再计连击。
 static void off_conn_close(off_conn_t *c) {
     if (c->fd < 0) return;
+    if (c->fd == 0) {                 /* ★ v6.106b 双保险：绝不 close(stdin) */
+        bs_log("[off] !! bogus slot fd=0 -> reset without close");
+        c->fd = -1;
+        return;
+    }
     if (c->nplen > 0) {
         char seq[200];
         int  cur = 0;
@@ -2612,6 +2617,13 @@ static void *off_poller(void *arg) {
 
 /// 首次连接时才建 poller（pipe + 线程各一次，之后永久复用）。
 static void off_poller_boot(void) {
+    /* ★ v6.106b（12-13 真机首装实测）：槽位必须在这里显式置 -1。
+       静态零初始化会让 fd=0（stdin）被当成"活跃连接"塞进 poll 集，实测
+       .219 一装就刷出 20+ 条 `stub conn hangup (revents=0x20 want=0 accn=0)`
+       —— 0x20 是 POLLNVAL（fd 无效），并且每条都会 close(0) 把 stdin 关掉。
+       pthread_once 保证本函数只跑一次且**其它线程会等到它返回**，
+       所以这里初始化 + off_start 在其后写 pending，天然无竞态。 */
+    for (int k = 0; k < OFF_MAX_CONN; k++) g_offc[k].fd = -1;
     if (pipe(g_off_wake) != 0) {
         g_off_wake[0] = g_off_wake[1] = -1;
         bs_log("[off] !! wake pipe fail errno=%d (will rely on %dms tick)",
