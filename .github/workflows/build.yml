@@ -52,7 +52,7 @@ jobs:
       - name: Sanity strings
         run: |
           strings bs_unlock.dylib | grep -q "keyhunt" || (echo "MISSING keyhunt" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.105" || (echo "MISSING v6.105" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.106" || (echo "MISSING v6.106" && exit 1)
           # ★ v6.101：mach port 阈值重生 + autosvc 强制 OFF->ON 两阶段
           #   动机见源码 v6.101 注释：桩不应答 recv rep key -> 每次连接净残留 ~3.89 port
           #   -> 撞 PORT_SPACE 114727 -> 内核 SIGKILL Agent（App 服务关闭不可自愈）。
@@ -137,8 +137,15 @@ jobs:
           if strings bs_unlock.dylib | grep -q "pthread_create fail rc"; then
             echo "NOTE: legacy off_worker kept for rollback (expected once)"
           fi
-          if [ "$(strings bs_unlock.dylib | grep -c 'off_worker' || true)" -lt 1 ]; then
-            echo "FATAL: off_worker rollback path missing (must be kept for A/B)" && exit 1
+          # off_worker 是 static 函数名，不进 strings —— 改查真机上会出现的日志串，
+          # 以及「桩里不再有 off_worker 线程」这条语义断言（pthread_create(off_worker)
+          # 的调用点已从 off_start 移除；残留的 off_worker 函数体只是回退备份）。
+          strings bs_unlock.dylib | grep -q "conn pkts=\[" || (echo "MISSING v6.106 conn pkts summary" && exit 1)
+          # 反向断言：poller 模式下 off_start 不许再创建线程 —— 二进制里
+          # pthread_create 只允许出现在 poller_boot（1 次）与其它无关线程里；
+          # 这里用源码级断言兜底（CI 有仓内源码）。
+          if grep -q "pthread_create(&th, &at, off_worker" bs_unlock.m; then
+            echo "FATAL: off_start still spawns a thread per connection (port leak back)" && exit 1
           fi
           if strings bs_unlock.dylib | grep -q "button found -> tap"; then
             echo "FATAL: blind UIButton tap path is back (can flip service OFF)" && exit 1
