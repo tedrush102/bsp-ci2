@@ -1136,9 +1136,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.108p"
+  #define BS_DYLIB_VER     "v6.109p"
 #else
-  #define BS_DYLIB_VER     "v6.108"
+  #define BS_DYLIB_VER     "v6.109"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -1796,6 +1796,13 @@ static volatile int  g_off_rk_conf     = 0;      // 1 = 已经惰性读过一次
 //   现场形态：每轮 262/208/16 -> 我们回 80+304 -> 厂商 30s 零字节 -> 关闭。
 //   修法：ack 立刻发，rep key 挂到 poller 到期队列，延迟 1000ms 再发。
 static volatile int  g_off_rk_delay_ms = 1000;   // conf: offrepkeydelay=（ms，0=立即，上限 30000）
+// ★★★★★ v6.109：rep key 的 IV 必须**接着上一条密文的链**。
+//   bb_L0WLJCTI4I 用同一个 CCCryptor 逐 16B 块 Update，成功解析后只清 acc / processed=0，
+//   **从不 Reset cryptor** ⇒ 我们发过去的第 N 个密文包，其 CBC IV 是第 N-1 个包密文的
+//   最后 16 字节。v6.107/108 每个包都用 md5(M) 重新起链 ⇒ 第二个包（rep key）被解成
+//   垃圾 ⇒ 长度校验失败 ⇒ 重试的 recv 空等 30s ⇒ `recv rep key failed!`。
+//   conf offrepkeyiv=：1=链式延续（默认）  0=每包 md5(M)（旧行为，对照用）
+static volatile int  g_off_rk_iv      = 1;
 static volatile long g_off_n_adopt    = 0;       // 累计被 poller 接管的连接数
 #define OFF_MP_TTL      300                 // 采样最短间隔（秒），避免频繁 mach_port_names
 
@@ -2378,6 +2385,8 @@ typedef struct {
     long     rk_ts;
     long     last;               /* 最近一次收到字节的时刻（空闲超时用） */
     long     rk_due_ms;          /* ★ v6.108: rep key 推迟到期时刻（单调 ms），0=不在队列 */
+    uint8_t  carry[16];          /* ★ v6.109: 上一条已发密文的最后 16 字节（下一包的 CBC IV） */
+    int      has_carry;
 } off_conn_t;
 
 static off_conn_t      g_offc[OFF_MAX_CONN];
@@ -2453,8 +2462,9 @@ static int off_send_repkey(off_conn_t *c) {
         if (dm < 0)     dm = 0;
         if (dm > 30000) dm = 30000;
         g_off_rk_delay_ms = dm;
-        bs_log("[off] offrepkey lazy-conf = %d (App-side, g_off_repkey_en), delay=%dms",
-               g_off_repkey_en, g_off_rk_delay_ms);
+        g_off_rk_iv = bs_conf_int_key("offrepkeyiv", 1) ? 1 : 0;
+        bs_log("[off] offrepkey lazy-conf = %d (App-side, g_off_repkey_en), delay=%dms, iv=%s",
+               g_off_repkey_en, g_off_rk_delay_ms, g_off_rk_iv ? "carry" : "md5");
     }
     if (!g_off_repkey_en)  return 0;
     if (c->fd < 0 || c->rk_sent) return 0;
@@ -2491,8 +2501,17 @@ static int off_send_repkey(off_conn_t *c) {
 
     uint8_t iv[16];
     size_t  moved = 0;
-    int ok = 0;
-    if (off_md5(c->m, 32, iv) == 0 &&
+    int ok = 0, carried = 0;
+    /* ★ v6.109：优先用链尾（上一条密文的最后 16B）当 IV —— 厂商 cryptor 不 Reset，
+       CBC 是跨包连续的。conf offrepkeyiv=0 可退回旧的「每包 md5(M)」。 */
+    if (g_off_rk_iv && c->has_carry) {
+        memcpy(iv, c->carry, 16);
+        carried = 1;
+    } else if (off_md5(c->m, 32, iv) != 0) {
+        bs_log("[off] !! repkey iv: md5 unavailable");
+        return 0;
+    }
+    if (off_aes_enc(c->ck, iv, pt, (size_t)total, ct, &moved) == 0 &&
         off_aes_enc(c->ck, iv, pt, (size_t)total, ct, &moved) == 0 &&
         moved == (size_t)total &&
         off_write_all(c->fd, ct, (size_t)total) == 0) ok = 1;
@@ -2506,9 +2525,11 @@ static int off_send_repkey(off_conn_t *c) {
     }
     c->rk_sent = 1;
     c->rk_ts   = (long)time(NULL);
+    memcpy(c->carry, ct + total - 16, 16);
+    c->has_carry = 1;
     __sync_fetch_and_add(&g_off_n_rk, 1);
-    bs_evt("[off] ★ repkey sent n=%d total=%d (段级 key 全表回推 -> state14 应成功，"
-           "连接转入静默保持)", n, total);
+    bs_evt("[off] ★ repkey sent n=%d total=%d iv=%s (段级 key 全表回推 -> state14 应成功，"
+           "连接转入静默保持)", n, total, carried ? "carry" : "md5");
     return 1;
 }
 
@@ -2584,6 +2605,10 @@ static int off_conn_feed(off_conn_t *c) {
                     bs_log("[off] send 80 failed (fd=%d errno=%d)", c->fd, errno);
                     return 1;
                 }
+                /* ★ v6.109：记住这条密文的尾块 —— 厂商的 CCCryptor 不 Reset，
+                   下一个包（rep key）的 CBC IV 就是它。 */
+                memcpy(c->carry, out + 80 - 16, 16);
+                c->has_carry = 1;
                 bs_log("[off] #%d %zu -> 80 (auth ok)", c->round, cl);
                 c->want = 16; c->in_cmd = 0;
             } else {                                  /* want == 16（accepted 包） */
@@ -2819,9 +2844,9 @@ static void off_poller_boot(void) {
     int rc = pthread_create(&th, &at, off_poller, NULL);
     pthread_attr_destroy(&at);
     if (rc == 0) {
-        bs_evt("[off] ★ poller started (v6.108 single-thread stub: "
+        bs_evt("[off] ★ poller started (v6.109 single-thread stub: "
                "per-conn 0 thread; residual leak is vendor-side per socket; "
-               "repkey deferred)");
+               "repkey deferred + cbc carry)");
     } else {
         bs_log("[off] !! poller create fail rc=%d", rc);
     }
@@ -3554,6 +3579,10 @@ static void bs_load_conf(void) {
             // ★ v6.107：合成 rep key 应答（默认关）。1 = 把段级 key 全表回推给厂商，
             //   让 state14 成功 -> 连接转入心跳保持 -> 52s 重连风暴消失。
             g_off_repkey_en = atoi(v) ? 1 : 0;
+        }
+        else if (!strcmp(k, "offrepkeyiv")) {
+            // ★ v6.109：rep key 的 CBC IV 来源。1=链式延续（默认），0=每包 md5(M)。
+            g_off_rk_iv = atoi(v) ? 1 : 0;
         }
         else if (!strcmp(k, "offrepkeydelay")) {
             // ★ v6.108：rep key 延后毫秒数（默认 1000）。0 = 立即（会与 ack 粘包，
