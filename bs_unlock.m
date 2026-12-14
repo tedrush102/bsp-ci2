@@ -1136,9 +1136,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.112p"
+  #define BS_DYLIB_VER     "v6.113p"
 #else
-  #define BS_DYLIB_VER     "v6.112"
+  #define BS_DYLIB_VER     "v6.113"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -1826,6 +1826,22 @@ static volatile long g_off_n_hb        = 0;      // 成功发出的心跳回包�
 static volatile long g_off_n_hb_skip   = 0;      // 因无会话 key 而放弃的次数
 static volatile long g_off_n_adopt    = 0;       // 累计被 poller 接管的连接数
 #define OFF_MP_TTL      300                 // 采样最短间隔（秒），避免频繁 mach_port_names
+
+// ---------------------------------------------------------------- 厂商模块提取（v6.113）
+// ★★★★★ 动机（12-14，用户问「原版 5 个模块能不能从真卡提取」）：
+//   厂商 Agent 二进制里 `.lua` **只出现在 Lua 解释器自己的搜索路径常量**
+//   （`LUA_PATH_5_2=/usr/local/share/lua/5.2/?.lua;...`），全文没有任何
+//   「把下发模块写成文件」的路径字符串；而 `_g_onion_data_dict` /
+//   `_set_script_onion_data` / `_get_script_onion_data` 三个全局符号都在。
+//   ⇒ 厂商下发的模块**只在内存字典里，从不落盘**（Lua 5.2 的 `load()` 直接吃字符串）。
+//   ⇒ 真卡上 `find -name '*.lua'` 永远拿不到原版模块，唯一出口是把字典 dump 出来。
+//   本函数就是那个出口：每拍比对指纹，变了就把全部条目写盘。
+//   conf `moddump=0` 可关（默认开 —— 与 offrepkey/offhb 同策略：装了即生效）。
+#define MOD_DUMP_DIR "/var/mobile/Media/bs_mods_dump"
+static volatile int  g_mod_dump_en   = 1;        // conf: moddump=（默认开）
+static volatile int  g_mod_dump_conf = 0;        // 1 = 已惰性读过一次 conf
+static unsigned long long g_mod_dump_sig = 0;    // 上次导出时的字典指纹
+static volatile long g_mod_dump_n   = 0;         // 累计导出成功的文件数
 
 // ★★★★ v6.25i：离线出站白名单（默认拒绝）。旧的「只管已知端口」有三个实证漏洞：
 //   ① 只处理 7891 / 7875 / 7880 —— 60.204.159.47 的**其它端口**直接落到
@@ -8037,6 +8053,92 @@ static int bs_inject_modules(uintptr_t base) {
     }
 }
 
+// ---------------------------------------------------------------- 厂商模块提取（v6.113）
+// 把 onion 字典（base+OFF_ONION_DICT，name -> NSData）里的全部条目导出到
+// MOD_DUMP_DIR/<name>.lua。真卡上跑一次，厂商下发的原版模块源码即到手。
+//
+// 实现要点（全部有实测依据）：
+//   • value 是 NSData（_NSInlineData），不是 NSString（v4 注释，.47 2026-09-26 实锤）；
+//     但也兼容 NSString（个别厂商分支可能塞字符串），两种都写。
+//   • 指纹 = 条数 × 各条 (keyLen*31 + valLen)，用素数乘加避免顺序敏感误判。
+//     看门狗 2s/拍，不限流会每 2s 刷一次盘 —— 指纹不变直接返回。
+//   • 绝不能在这里 removeObject / 改字典：只读。清字典是 bs_wipe_onion_dict 的事。
+//   • 失败不重试、不阻断：写不进去只记一条 [dump] write failed（沙盒/权限问题常见）。
+static int bs_dump_onion_dict(uintptr_t base, int force) {
+    if (!base) return 0;
+    if (!g_mod_dump_conf) {
+        /* ★ 同 offrepkey/offhb 的坑：App/Agent 都不跑 bs_load_conf()，
+           conf 只能惰性读、只读一次。判据**只看 conf**（默认 1 ⇒ 写了 0 才关）。 */
+        g_mod_dump_conf = 1;
+        g_mod_dump_en   = bs_conf_int_key("moddump", 1) ? 1 : 0;
+        bs_log("[dump] moddump lazy-conf = %d (default on)", g_mod_dump_en);
+    }
+    if (!g_mod_dump_en) return 0;
+
+    // ★★★ 线程安全：字典是厂商的 NSMutableDictionary，厂商侧 setOnion / 换字典
+    //   随时可能发生，NSMutableDictionary 并发读写会炸（-allKeys 期间被改）。
+    //   这里只做「读快照 + 写盘」，全程 @try 兜住，失败静默跳过 —— 取证功能
+    //   绝不能反过来把产品搞崩。调用方已把频率降到 60s/次（不是 2s/拍）。
+    @try {
+        @autoreleasepool {
+        void *dp = *(void **)(base + OFF_ONION_DICT);
+        if (!dp) return 0;
+        NSMutableDictionary *dict = (__bridge NSMutableDictionary *)dp;
+        if (![dict isKindOfClass:[NSMutableDictionary class]]) return 0;
+
+        NSArray *keys = [dict allKeys];
+        NSUInteger n = keys.count;
+        if (n == 0) return 0;
+
+        unsigned long long sig = (unsigned long long)n;
+        for (id k in keys) {
+            id v = dict[k];
+            NSUInteger kl = [k isKindOfClass:[NSString class]] ? (NSUInteger)[(NSString *)k length] : 0;
+            NSUInteger vl = [v isKindOfClass:[NSData class]]    ? (NSUInteger)[(NSData *)v length]
+                          : ([v isKindOfClass:[NSString class]] ? (NSUInteger)[(NSString *)v length] : 0);
+            sig = sig * 1000003ULL + (unsigned long long)(kl * 31 + vl);
+        }
+        if (!force && sig == g_mod_dump_sig) return 0;   // 无变化，不刷盘
+        g_mod_dump_sig = sig;
+
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm createDirectoryAtPath:@(MOD_DUMP_DIR)
+      withIntermediateDirectories:YES attributes:nil error:nil];
+
+        int wrote = 0;
+        for (id k in keys) {
+            if (![k isKindOfClass:[NSString class]]) continue;
+            id v = dict[k];
+            NSData *d = nil;
+            if ([v isKindOfClass:[NSData class]]) {
+                d = (NSData *)v;
+            } else if ([v isKindOfClass:[NSString class]]) {
+                d = [(NSString *)v dataUsingEncoding:NSUTF8StringEncoding];
+            }
+            if (d.length == 0) continue;
+
+            NSString *f = [NSString stringWithFormat:@"%@.lua", (NSString *)k];
+            NSString *p = [@(MOD_DUMP_DIR) stringByAppendingPathComponent:f];
+            if ([d writeToFile:p atomically:YES]) {
+                wrote++;
+                bs_log("[dump] %s (%lu bytes)", [(NSString *)k UTF8String],
+                       (unsigned long)d.length);
+            } else {
+                bs_log("[dump] write failed: %s", [(NSString *)k UTF8String]);
+            }
+        }
+        g_mod_dump_n += wrote;
+        bs_log("[dump] onion -> %s n=%d wrote=%d total=%ld", MOD_DUMP_DIR,
+               (int)n, wrote, g_mod_dump_n);
+            return wrote;
+        }
+    } @catch (NSException *e) {
+        bs_log("[dump] exception %s: %s", [[e name] UTF8String],
+               [[e reason] UTF8String]);
+        return -1;
+    }
+}
+
 // ---------------------------------------------------------------- 看门狗
 // ★ v6.24d：读文件尾部并统计 needle 出现次数（近因签名判定；只读，不挑格式）
 // ★ v6.24h：崩溃证据落盘 marker —— agent.log 在 App 重启时会被轮转清空
@@ -8768,6 +8870,7 @@ static void *bs_watchdog(void *arg) {
     volatile uint64_t *stp  = (volatile uint64_t *)(base + OFF_STATE);
     volatile uint8_t  *runp = (volatile uint8_t  *)(base + OFF_RUN);
     uint64_t last_state = (uint64_t)-1;
+    int dump_tick = 0;   // ★ v6.113：onion 字典导出节流计数（30 拍 = 60s 一次）
     int stale = 0;
     // ★ v4.1：不再用 bool 锁死「只灌一次」。产品会在 _bb_init_script_player 里
     //   把整个 onion 字典**换新对象**（实测 str x0,[x9] 整体替换），换掉后旧判断
@@ -8837,6 +8940,17 @@ static void *bs_watchdog(void *arg) {
 
     for (;;) {
         sleep(WD_TICK_SECS);
+
+        // ★ v6.113：厂商模块提取 —— 60s 一次比对 onion 字典指纹，变了才写盘。
+        //   真卡上厂商下发的模块只存在于这个字典（不落盘，见 MOD_DUMP_DIR 注释），
+        //   所以这是拿到原版源码的唯一出口。假卡上导出的是我们自己注入的那几个，
+        //   内容一致（md5 相同），等于每台机都有本地副本可核对。
+        //   ★ 节流到 60s 而非每拍：字典是厂商的 NSMutableDictionary，读得越勤
+        //     越容易撞上它并发 setOnion / 整体换字典；函数内另有 @try 兜底。
+        if (++dump_tick >= 30) {
+            dump_tick = 0;
+            bs_dump_onion_dict(base, 0);
+        }
 
         uint64_t st  = *stp;
         uint8_t  run = *runp;

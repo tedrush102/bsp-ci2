@@ -52,7 +52,7 @@ jobs:
       - name: Sanity strings
         run: |
           strings bs_unlock.dylib | grep -q "keyhunt" || (echo "MISSING keyhunt" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.112" || (echo "MISSING v6.112" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.113" || (echo "MISSING v6.113" && exit 1)
           # ★ v6.101：mach port 阈值重生 + autosvc 强制 OFF->ON 两阶段
           #   动机见源码 v6.101 注释：桩不应答 recv rep key -> 每次连接净残留 ~3.89 port
           #   -> 撞 PORT_SPACE 114727 -> 内核 SIGKILL Agent（App 服务关闭不可自愈）。
@@ -168,6 +168,25 @@ jobs:
             echo "FATAL: offhb 懒加载判据仍带 !en（conf 将无法关闭）" && exit 1
           fi
 
+          # ★★★★★ v6.113（2026-12-14）：厂商模块提取（onion 字典 → 磁盘）。
+          #   动机：厂商 Agent 二进制里 `.lua` 只出现在 Lua 解释器搜索路径常量，
+          #   模块不落盘、只在 _g_onion_data_dict 内存里 ⇒ 真卡取证唯一出口是 dump。
+          #   这几条断言防「函数被删/调用点被摘/开关默认值被改回去」后静默失效：
+          #   函数还在但没人调用 = 磁盘永远没有 bs_mods_dump，且 CI 全绿（最难查）。
+          grep -q "static int bs_dump_onion_dict(uintptr_t base, int force)" bs_unlock.m \
+            || (echo "FATAL: bs_dump_onion_dict 定义缺失（真卡原版模块将无法提取）" && exit 1)
+          grep -q "bs_dump_onion_dict(base, 0);" bs_unlock.m \
+            || (echo "FATAL: 看门狗没有调用 bs_dump_onion_dict（函数存在但永不执行）" && exit 1)
+          grep -q "g_mod_dump_en   = 1;" bs_unlock.m \
+            || (echo "FATAL: moddump 默认值必须为 1（装了包就得出 dump）" && exit 1)
+          grep -q 'bs_conf_int_key("moddump", 1)' bs_unlock.m \
+            || (echo "FATAL: moddump 懒加载缺省必须是 1" && exit 1)
+          if grep -q "if (!g_mod_dump_en && !g_mod_dump_conf)" bs_unlock.m; then
+            echo "FATAL: moddump 懒加载判据带 !en（默认 1 后 conf 关不掉）" && exit 1
+          fi
+          strings bs_unlock.dylib | grep -q "bs_mods_dump" \
+            || (echo "MISSING v6.113 dump dir string" && exit 1)
+
           # ★★★★★ v6.108（2026-12-13 .219 实测）：rep key 必须**延后**发。
           # 现场：v6.107 把 80B ack 与 304B rep key 相隔 ~1ms 连发 -> 厂商
           # bb_L0WLJCTI4I 的 recv(fd,buf,1024) 一次吃掉 384B -> 校验 *(u32*)=80 != 384
@@ -250,7 +269,7 @@ jobs:
           strings bs_unlock.dylib | grep -q "hard-fail CLEARED by center run evidence" || (echo "MISSING v6.66 hard-fail clear on center run" && exit 1)
           # ★ v6.67：func-nil 是本 dylib 唯一允许的自动运行路径
           strings bs_unlock.dylib | grep -q "func-nil EXEMPT: hard-fail bypassed" || (echo "MISSING v6.67 func-nil hard-fail exemption" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.112" || (echo "MISSING v6.112 tag" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.113" || (echo "MISSING v6.113 tag" && exit 1)
           if strings bs_unlock.dylib | grep -q "v6\.99p2"; then echo "STALE: v6.99p2 banner still present" && exit 1; fi
           # ★ v6.96：中控停止同步取证（8235「停了又自己跑」根治，2026-11-24）
           strings bs_unlock.dylib | grep -q "center stop operate captured" || (echo "MISSING v6.96 center-stop sync" && exit 1)
@@ -625,7 +644,7 @@ jobs:
           echo "=== probe variant carries the lock banner + own version tag ==="
           strings bs_unlock_probe.dylib | grep -q "probe-locked build, MODE_UNLOCK not compiled" \
             || (echo "MISSING v6.62 probe-lock banner" && exit 1)
-          strings bs_unlock_probe.dylib | grep -q "v6.112p" || (echo "MISSING v6.112p probe version tag" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "v6.113p" || (echo "MISSING v6.113p probe version tag" && exit 1)
 
           echo "=== full build must NOT carry the lock banner (macro really gated) ==="
           if strings bs_unlock.dylib | grep -q "probe-locked build"; then
