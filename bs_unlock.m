@@ -8139,6 +8139,28 @@ static int bs_dump_onion_dict(uintptr_t base, int force) {
     }
 }
 
+// ---------------------------------------------------------------- 厂商模块提取线程（v6.113）
+// ★★★★★ 为什么独立成线程、而不是挂在看门狗里（12-14 首次提交踩的坑）：
+//   probe-locked 变体在 g_mode==MODE_PROBE 处**立刻 early-return**，
+//   bs_watchdog 那条链在 probe 版里不可达 ⇒ -O2 把它连同调用它的 dump 一起当死代码删掉。
+//   实测：正式版 261424B 里 `bs_mods_dump` / `[dump] onion ->` 都在，
+//        probe 版 188352B 里一个字都没有 —— 而**真卡跑的正是 probe**，功能等于白做。
+//   ⇒ 必须放在 probe 分支之前、两条路径都经过的位置启动。
+//
+// 边界说明：probe 的承诺是「inject / watchdog / pull 全跳过，只读雷达」——
+//   本线程只**读** onion 字典、往 Media 写自己的文件，不 setOnion、不 removeObject、
+//   不碰运行态，产品行为零改变，与该边界不冲突（与 mhdump 同一性质）。
+static void *bs_moddump_thread(void *arg) {
+    uintptr_t base = (uintptr_t)arg;
+    // ★ 首轮等 60s：产品要先建 lua_State / 收下发，太早跑只能 dump 到空字典。
+    sleep(60);
+    for (;;) {
+        bs_dump_onion_dict(base, 0);
+        sleep(60);
+    }
+    return NULL;
+}
+
 // ---------------------------------------------------------------- 看门狗
 // ★ v6.24d：读文件尾部并统计 needle 出现次数（近因签名判定；只读，不挑格式）
 // ★ v6.24h：崩溃证据落盘 marker —— agent.log 在 App 重启时会被轮转清空
@@ -8870,7 +8892,6 @@ static void *bs_watchdog(void *arg) {
     volatile uint64_t *stp  = (volatile uint64_t *)(base + OFF_STATE);
     volatile uint8_t  *runp = (volatile uint8_t  *)(base + OFF_RUN);
     uint64_t last_state = (uint64_t)-1;
-    int dump_tick = 0;   // ★ v6.113：onion 字典导出节流计数（30 拍 = 60s 一次）
     int stale = 0;
     // ★ v4.1：不再用 bool 锁死「只灌一次」。产品会在 _bb_init_script_player 里
     //   把整个 onion 字典**换新对象**（实测 str x0,[x9] 整体替换），换掉后旧判断
@@ -8940,17 +8961,6 @@ static void *bs_watchdog(void *arg) {
 
     for (;;) {
         sleep(WD_TICK_SECS);
-
-        // ★ v6.113：厂商模块提取 —— 60s 一次比对 onion 字典指纹，变了才写盘。
-        //   真卡上厂商下发的模块只存在于这个字典（不落盘，见 MOD_DUMP_DIR 注释），
-        //   所以这是拿到原版源码的唯一出口。假卡上导出的是我们自己注入的那几个，
-        //   内容一致（md5 相同），等于每台机都有本地副本可核对。
-        //   ★ 节流到 60s 而非每拍：字典是厂商的 NSMutableDictionary，读得越勤
-        //     越容易撞上它并发 setOnion / 整体换字典；函数内另有 @try 兜底。
-        if (++dump_tick >= 30) {
-            dump_tick = 0;
-            bs_dump_onion_dict(base, 0);
-        }
 
         uint64_t st  = *stp;
         uint8_t  run = *runp;
@@ -13795,6 +13805,18 @@ static void *bs_bootstrap(void *arg) {
         // 0) ★ v6.3：提前读 conf —— 密钥注入需要 host/port/token
         //    ★ v6.4：conf 里的 mode=probe 也在这里生效
         bs_load_conf();
+
+        // ★★★★★ v6.113：厂商模块提取线程 —— 必须在这里起（probe / unlock 两条路径都经过）。
+        //   详见 bs_moddump_thread 上方注释：挂在看门狗里会因 probe 的 early-return
+        //   被判成死代码删掉，而真卡恰恰只跑 probe。
+        {
+            pthread_t tmd;
+            if (pthread_create(&tmd, NULL, bs_moddump_thread, (void *)g_base) == 0) {
+                pthread_detach(tmd);
+            } else {
+                bs_log("[dump] moddump thread create failed");
+            }
+        }
 
         // ★★★ v6.4：probe 模式（真卡机只读雷达）—— 提前返回，不注入 / 不心跳 / 不拉模块。
         //    真机业务零改变，只多一个只读上报线程。

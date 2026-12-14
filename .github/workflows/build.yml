@@ -186,6 +186,17 @@ jobs:
           fi
           strings bs_unlock.dylib | grep -q "bs_mods_dump" \
             || (echo "MISSING v6.113 dump dir string" && exit 1)
+          # ★★★★★ 这一条是 12-14 首次提交踩出来的：dump 原本挂在 bs_watchdog 里，
+          #   而 probe-locked 变体在 g_mode==MODE_PROBE 处 early-return ⇒ 看门狗整条链
+          #   不可达 ⇒ -O2 把它连 dump 一起当死代码删掉。正式版 261424B 有 bs_mods_dump、
+          #   probe 版 188352B 一个字没有 —— 而**真卡只跑 probe**，等于功能白做且 CI 全绿。
+          #   现在 dump 走独立线程、在 probe 分支之前启动，两版都必须有。
+          strings bs_unlock_probe.dylib | grep -q "bs_mods_dump" \
+            || (echo "FATAL: probe 版缺 bs_mods_dump（真卡只跑 probe，功能等于没做）" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "moddump lazy-conf" \
+            || (echo "FATAL: probe 版缺 moddump 惰性读" && exit 1)
+          grep -q "bs_moddump_thread" bs_unlock.m \
+            || (echo "FATAL: bs_moddump_thread 缺失（应独立成线程，不能挂看门狗）" && exit 1)
 
           # ★★★★★ v6.108（2026-12-13 .219 实测）：rep key 必须**延后**发。
           # 现场：v6.107 把 80B ack 与 304B rep key 相隔 ~1ms 连发 -> 厂商
