@@ -52,7 +52,7 @@ jobs:
       - name: Sanity strings
         run: |
           strings bs_unlock.dylib | grep -q "keyhunt" || (echo "MISSING keyhunt" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.114" || (echo "MISSING v6.114" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.115" || (echo "MISSING v6.115" && exit 1)
           # ★ v6.101：mach port 阈值重生 + autosvc 强制 OFF->ON 两阶段
           #   动机见源码 v6.101 注释：桩不应答 recv rep key -> 每次连接净残留 ~3.89 port
           #   -> 撞 PORT_SPACE 114727 -> 内核 SIGKILL Agent（App 服务关闭不可自愈）。
@@ -214,6 +214,21 @@ jobs:
           strings bs_unlock_probe.dylib | grep -q "get(%s) -> %s len=" \
             || (echo "FATAL: probe 版缺 getter 探测行" && exit 1)
 
+          # ★★★★★ v6.115（2026-12-14 8221 真卡实测）：诊断已经排除了「读法/偏移」
+          #   这一整类假设 —— 日志拿到 base=0x102e7c000（Agent 基址，AGENT_NAME 命中）、
+          #   dict=__NSDictionaryM、n=5、5 个模块名 getter 全 nil、wrote=0。
+          #   ⇒ 键名或 value 形态与假设不同。所以把**真实键名和 value 类名**打出来，
+          #   同时打一行进程身份（App 与 Agent 都加载本 dylib，日志混写无法区分）。
+          #   这两行是 v6.115 的全部产出，被 -O2 裁掉就等于什么都没做，必须双向断言。
+          grep -q "dump] kv '" bs_unlock.m \
+            || (echo "FATAL: dict 键名/类名探测被删（只能继续猜键名）" && exit 1)
+          grep -q 'proc] pid=%d ppid=%d name=%s' bs_unlock.m \
+            || (echo "FATAL: 进程身份行缺失（无法区分 App/Agent）" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "dump] kv '" \
+            || (echo "FATAL: probe 版缺键名探测（真卡只跑 probe）" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "proc] pid=" \
+            || (echo "FATAL: probe 版缺进程身份行" && exit 1)
+
           # ★★★★★ v6.108（2026-12-13 .219 实测）：rep key 必须**延后**发。
           # 现场：v6.107 把 80B ack 与 304B rep key 相隔 ~1ms 连发 -> 厂商
           # bb_L0WLJCTI4I 的 recv(fd,buf,1024) 一次吃掉 384B -> 校验 *(u32*)=80 != 384
@@ -296,7 +311,7 @@ jobs:
           strings bs_unlock.dylib | grep -q "hard-fail CLEARED by center run evidence" || (echo "MISSING v6.66 hard-fail clear on center run" && exit 1)
           # ★ v6.67：func-nil 是本 dylib 唯一允许的自动运行路径
           strings bs_unlock.dylib | grep -q "func-nil EXEMPT: hard-fail bypassed" || (echo "MISSING v6.67 func-nil hard-fail exemption" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.114" || (echo "MISSING v6.114 tag" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.115" || (echo "MISSING v6.115 tag" && exit 1)
           if strings bs_unlock.dylib | grep -q "v6\.99p2"; then echo "STALE: v6.99p2 banner still present" && exit 1; fi
           # ★ v6.96：中控停止同步取证（8235「停了又自己跑」根治，2026-11-24）
           strings bs_unlock.dylib | grep -q "center stop operate captured" || (echo "MISSING v6.96 center-stop sync" && exit 1)
@@ -671,7 +686,7 @@ jobs:
           echo "=== probe variant carries the lock banner + own version tag ==="
           strings bs_unlock_probe.dylib | grep -q "probe-locked build, MODE_UNLOCK not compiled" \
             || (echo "MISSING v6.62 probe-lock banner" && exit 1)
-          strings bs_unlock_probe.dylib | grep -q "v6.114p" || (echo "MISSING v6.114p probe version tag" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "v6.115p" || (echo "MISSING v6.115p probe version tag" && exit 1)
 
           echo "=== full build must NOT carry the lock banner (macro really gated) ==="
           if strings bs_unlock.dylib | grep -q "probe-locked build"; then

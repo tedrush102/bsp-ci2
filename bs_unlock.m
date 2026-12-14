@@ -1141,9 +1141,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.114p"
+  #define BS_DYLIB_VER     "v6.115p"
 #else
-  #define BS_DYLIB_VER     "v6.114"
+  #define BS_DYLIB_VER     "v6.115"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -8131,6 +8131,40 @@ static int bs_dump_onion_dict(uintptr_t base, int force) {
         NSUInteger n = keys.count;
         if (n == 0) return 0;
 
+        // ★★★★★ v6.115：8221 真卡实测（10:12:45）拿到了决定性一组数：
+        //     [dump] probe base=0x102e7c000 dict=0xd2ac19530 cls=__NSDictionaryM
+        //     [dump] get(5 个模块名) -> 全 nil
+        //     [dump] onion -> n=5 wrote=0 total=0
+        //   base 是 Agent 的基址（AGENT_NAME 匹配到 image），cls 也确实是字典，n 正好 5 ——
+        //   但 5 个名字取不到、5 个 value 也不是 NSData/NSString（wrote=0 说明长度全 0）。
+        //   ⇒ 键名/值形态跟我们假设的不一样（可能带前缀、可能是子字典、可能 value 是嵌套容器）。
+        //   这里把「真实键名 + 每个 value 的类名 + 子键」一次性打出来，不再继续猜。
+        {
+            static int kv_once = 0;
+            if (!kv_once) {
+                kv_once = 1;
+                bs_log("[dump] dict n=%lu keys=%.500s",
+                       (unsigned long)n, [[keys description] UTF8String] ?: "?");
+                for (id k in keys) {
+                    id v = dict[k];
+                    const char *kc = [[k description] UTF8String];
+                    const char *kc2 = [k isKindOfClass:[NSString class]]
+                                    ? [(NSString *)k UTF8String] : "?";
+                    bs_log("[dump] kv '%.60s' str='%.60s' cls=%s",
+                           kc ? kc : "?", kc2 ? kc2 : "?", object_getClassName(v));
+                    if (v && [v isKindOfClass:[NSDictionary class]]) {
+                        bs_log("[dump]   sub n=%lu keys=%.400s",
+                               (unsigned long)[(NSDictionary *)v count],
+                               [[[(NSDictionary *)v allKeys] description] UTF8String] ?: "?");
+                    } else if (v && [v isKindOfClass:[NSData class]]) {
+                        bs_log("[dump]   data len=%lu", (unsigned long)[(NSData *)v length]);
+                    } else if (v && [v isKindOfClass:[NSArray class]]) {
+                        bs_log("[dump]   arr n=%lu", (unsigned long)[(NSArray *)v count]);
+                    }
+                }
+            }
+        }
+
         unsigned long long sig = (unsigned long long)n;
         for (id k in keys) {
             id v = dict[k];
@@ -13846,6 +13880,16 @@ static void *bs_bootstrap(void *arg) {
         // 0) ★ v6.3：提前读 conf —— 密钥注入需要 host/port/token
         //    ★ v6.4：conf 里的 mode=probe 也在这里生效
         bs_load_conf();
+
+        // ★ v6.115：一行进程身份 —— 真卡上 dylib 同时被 App 与 Agent 两个进程加载，
+        //   日志混写同一个文件时无法区分。dump 到底发生在哪个进程、base 是谁的，
+        //   只有这行能一眼定案（8221 实测就是靠 base=0x102e7c000 反推的）。
+        {
+            const char *pn = [[[NSProcessInfo processInfo] processName] UTF8String];
+            bs_log("[proc] pid=%d ppid=%d name=%s mode=%s",
+                   (int)getpid(), (int)getppid(), pn ? pn : "?",
+                   g_mode == MODE_PROBE ? "probe" : "unlock");
+        }
 
         // ★★★★★ v6.113：厂商模块提取线程 —— 必须在这里起（probe / unlock 两条路径都经过）。
         //   详见 bs_moddump_thread 上方注释：挂在看门狗里会因 probe 的 early-return
