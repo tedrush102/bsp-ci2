@@ -52,7 +52,7 @@ jobs:
       - name: Sanity strings
         run: |
           strings bs_unlock.dylib | grep -q "keyhunt" || (echo "MISSING keyhunt" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.113" || (echo "MISSING v6.113" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.114" || (echo "MISSING v6.114" && exit 1)
           # ★ v6.101：mach port 阈值重生 + autosvc 强制 OFF->ON 两阶段
           #   动机见源码 v6.101 注释：桩不应答 recv rep key -> 每次连接净残留 ~3.89 port
           #   -> 撞 PORT_SPACE 114727 -> 内核 SIGKILL Agent（App 服务关闭不可自愈）。
@@ -198,6 +198,22 @@ jobs:
           grep -q "bs_moddump_thread" bs_unlock.m \
             || (echo "FATAL: bs_moddump_thread 缺失（应独立成线程，不能挂看门狗）" && exit 1)
 
+          # ★★★★★ v6.114（2026-12-14）：dump 诊断 + 厂商 getter 单键探测。
+          #   动机：真卡 8221 上 dump 一条都没出，但脚本能正常打到 click blood block
+          #   attack —— 而 waitCallModule 的唯一实现就是 get_script_onion_data(name)
+          #   取字典、取不到 push(false) 死等，没有网络回退。所以字典必然非空，
+          #   dump 静默只能是 base/dict/n 三段之一。没有这三行证据就只能靠猜。
+          grep -q "#define OFF_GET_ONION" bs_unlock.m \
+            || (echo "FATAL: OFF_GET_ONION 缺失（无法直接调厂商取值函数验证）" && exit 1)
+          grep -q "dump] probe base=" bs_unlock.m \
+            || (echo "FATAL: dump 诊断行被删（真卡上又只能猜 base/dict 是否有效）" && exit 1)
+          grep -q "k_probe_names" bs_unlock.m \
+            || (echo "FATAL: k_probe_names 缺失（单键探测表）" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "dump] probe base=" \
+            || (echo "FATAL: probe 版缺 dump 诊断行（真卡只跑 probe）" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "get(%s) -> %s len=" \
+            || (echo "FATAL: probe 版缺 getter 探测行" && exit 1)
+
           # ★★★★★ v6.108（2026-12-13 .219 实测）：rep key 必须**延后**发。
           # 现场：v6.107 把 80B ack 与 304B rep key 相隔 ~1ms 连发 -> 厂商
           # bb_L0WLJCTI4I 的 recv(fd,buf,1024) 一次吃掉 384B -> 校验 *(u32*)=80 != 384
@@ -280,7 +296,7 @@ jobs:
           strings bs_unlock.dylib | grep -q "hard-fail CLEARED by center run evidence" || (echo "MISSING v6.66 hard-fail clear on center run" && exit 1)
           # ★ v6.67：func-nil 是本 dylib 唯一允许的自动运行路径
           strings bs_unlock.dylib | grep -q "func-nil EXEMPT: hard-fail bypassed" || (echo "MISSING v6.67 func-nil hard-fail exemption" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.113" || (echo "MISSING v6.113 tag" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.114" || (echo "MISSING v6.114 tag" && exit 1)
           if strings bs_unlock.dylib | grep -q "v6\.99p2"; then echo "STALE: v6.99p2 banner still present" && exit 1; fi
           # ★ v6.96：中控停止同步取证（8235「停了又自己跑」根治，2026-11-24）
           strings bs_unlock.dylib | grep -q "center stop operate captured" || (echo "MISSING v6.96 center-stop sync" && exit 1)
@@ -655,7 +671,7 @@ jobs:
           echo "=== probe variant carries the lock banner + own version tag ==="
           strings bs_unlock_probe.dylib | grep -q "probe-locked build, MODE_UNLOCK not compiled" \
             || (echo "MISSING v6.62 probe-lock banner" && exit 1)
-          strings bs_unlock_probe.dylib | grep -q "v6.113p" || (echo "MISSING v6.113p probe version tag" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "v6.114p" || (echo "MISSING v6.114p probe version tag" && exit 1)
 
           echo "=== full build must NOT carry the lock banner (macro really gated) ==="
           if strings bs_unlock.dylib | grep -q "probe-locked build"; then

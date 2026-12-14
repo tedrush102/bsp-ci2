@@ -732,6 +732,11 @@ extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task,
 #define OFF_STATE     0x53048   // _g_lua_state (lua_State*)，加载闸门
 #define OFF_RUN       0x53095   // _g_bb_script_run (u8: 1 = 脚本运行中)
 #define OFF_ONION_DICT 0x532c0  // onion 模块字典 (NSMutableDictionary*: name -> code)
+// ★★★★★ v6.114：厂商自己的取值函数 _get_script_onion_data(key) —— 就是 waitCallModule
+//   内部调用的那一个（_lua_bb_wait_call_module+0x58 处 bl 0x4844），返回 dict[key]。
+//   偏移取自 Agent 符号表（8221 真机 2026-11-25 重打包版 c0ee263d 与 9-29 版
+//   63d9fb43 逐一核对，_g_onion_data_dict 与它都稳定在 0x532c0 / 0x4844）。
+#define OFF_GET_ONION  0x4844   // id _get_script_onion_data(id key)
 #define OFF_RS_1A8    0x531a8   // 脚本状态码 (int32)
 
 #define FN_SET_OPER   0xd8a0    // void _set_user_script_operate(int)
@@ -1136,9 +1141,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.113p"
+  #define BS_DYLIB_VER     "v6.114p"
 #else
-  #define BS_DYLIB_VER     "v6.113"
+  #define BS_DYLIB_VER     "v6.114"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -8054,6 +8059,13 @@ static int bs_inject_modules(uintptr_t base) {
 }
 
 // ---------------------------------------------------------------- 厂商模块提取（v6.113）
+// v6.114：这 5 个名字来自 beta.so 全部 t=1 段里 wait_call_func(X,"X") 的 X 全集
+//   （csws 010906 现役版 + 8221 真机 11-25 重打包版都逐一核对过）。
+static const char *const k_probe_names[] = {
+    "check_attack_monster", "task_day_pickup", "operate_pickup_goods",
+    "task_lhdb_into",       "tool_cgxg_change"
+};
+static int g_mod_dump_tick = 0;   // 诊断行节流：10 拍（=10 分钟）一条，不刷屏
 // 把 onion 字典（base+OFF_ONION_DICT，name -> NSData）里的全部条目导出到
 // MOD_DUMP_DIR/<name>.lua。真卡上跑一次，厂商下发的原版模块源码即到手。
 //
@@ -8074,6 +8086,35 @@ static int bs_dump_onion_dict(uintptr_t base, int force) {
         bs_log("[dump] moddump lazy-conf = %d (default on)", g_mod_dump_en);
     }
     if (!g_mod_dump_en) return 0;
+
+    // ★★★★★ v6.114：诊断 + 厂商 getter 单键验证（2026-12-14 真卡 8221 追查产物）
+    //   实证链：_lua_bb_wait_call_module 的唯一动作就是
+    //        _get_script_onion_data(name) -> luaL_loadstring -> lua_pcall -> push(true)
+    //   取不到就 push(false)，wait_call_func 于是 while(true) 每秒轮询 —— **没有网络回退**。
+    //   而真卡上脚本能正常打到 click blood block attack（38 次）⇒ 字典必然非空。
+    //   可本机 dump 一条 [dump] onion 都没出 ⇒ 只能是 base / dict / n 三段之一，
+    //   所以先把这三个值落证据；同时用厂商自己的 getter 单键探一次（校验是类实例才调，
+    //   避免 base 算错时直接 BAD_ACCESS —— @try 拦不住 SIGSEGV）。
+    if ((g_mod_dump_tick++ % 10) == 0) {
+        static int once = 0;
+        void *dpx = *(void **)(base + OFF_ONION_DICT);
+        bs_log("[dump] probe base=%p dict=%p cls=%s off=0x%lx",
+               (void *)base, dpx,
+               dpx ? object_getClassName((__bridge id)dpx) : "-",
+               (unsigned long)OFF_ONION_DICT);
+        // getter 每进程只探一次：base+0x4844 若因厂商改版而不是那个函数，
+        // 直接 BL 过去就是 SIGSEGV（@try 拦不住），所以次数压到最低。
+        if (!once && dpx && [((__bridge id)dpx) isKindOfClass:[NSMutableDictionary class]]) {
+            once = 1;
+            id (*getter)(id) = (id (*)(id))(base + OFF_GET_ONION);
+            for (int i = 0; i < 5; i++) {
+                id v = getter((__bridge id)[NSString stringWithUTF8String:k_probe_names[i]]);
+                bs_log("[dump] get(%s) -> %s len=%lu", k_probe_names[i],
+                       v ? object_getClassName(v) : "nil",
+                       v ? (unsigned long)[(NSData *)v length] : 0UL);
+            }
+        }
+    }
 
     // ★★★ 线程安全：字典是厂商的 NSMutableDictionary，厂商侧 setOnion / 换字典
     //   随时可能发生，NSMutableDictionary 并发读写会炸（-allKeys 期间被改）。
