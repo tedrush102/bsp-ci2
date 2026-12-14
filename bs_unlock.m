@@ -1141,9 +1141,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.115p"
+  #define BS_DYLIB_VER     "v6.116p"
 #else
-  #define BS_DYLIB_VER     "v6.115"
+  #define BS_DYLIB_VER     "v6.116"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -8214,24 +8214,81 @@ static int bs_dump_onion_dict(uintptr_t base, int force) {
     }
 }
 
-// ---------------------------------------------------------------- 厂商模块提取线程（v6.113）
-// ★★★★★ 为什么独立成线程、而不是挂在看门狗里（12-14 首次提交踩的坑）：
-//   probe-locked 变体在 g_mode==MODE_PROBE 处**立刻 early-return**，
-//   bs_watchdog 那条链在 probe 版里不可达 ⇒ -O2 把它连同调用它的 dump 一起当死代码删掉。
-//   实测：正式版 261424B 里 `bs_mods_dump` / `[dump] onion ->` 都在，
-//        probe 版 188352B 里一个字都没有 —— 而**真卡跑的正是 probe**，功能等于白做。
-//   ⇒ 必须放在 probe 分支之前、两条路径都经过的位置启动。
+// ---------------------------------------------------------------- 厂商模块提取线程（v6.113 -> v6.116）
+// 为什么独立成线程：probe-locked 变体在 MODE_PROBE 处 early-return，
+//   挂在 bs_watchdog 链上会被 -O2 当死代码删掉，而真卡只跑 probe。
+// 边界：只读字典、只往 Media 下自己的目录写文件，不 setOnion、不 removeObject、不动运行态。
 //
-// 边界说明：probe 的承诺是「inject / watchdog / pull 全跳过，只读雷达」——
-//   本线程只**读** onion 字典、往 Media 写自己的文件，不 setOnion、不 removeObject、
-//   不碰运行态，产品行为零改变，与该边界不冲突（与 mhdump 同一性质）。
+// v6.116：8221 真卡 10:25 日志把「值形态」这件事定死了 ——
+//   [proc] pid=37829 ppid=41307 name=BetaScreenTYMDESUJCX8TAgent mode=probe
+//   [dump] probe base=0x100188000 dict=0x9a4b60860 cls=__NSDictionaryM off=0x532c0
+//   [dump] kv 'operate_pickup_goods' cls=NSNull
+//   [dump] kv 'task_lhdb_into'      cls=NSNull
+//   [dump] kv 'tool_cgxg_change'    cls=NSNull
+//   [dump] kv 'task_day_pickup'     cls=NSNull
+//   [dump] kv 'check_attack_monster' cls=NSNull
+//   [dump] onion -> n=5 wrote=0 total=0
+//   => 偏移、键名、进程、字典类型四项全部正确，唯一异常是 5 个 value 都是 NSNull。
+//   厂商流程（_lua_bb_wait_call_module @0x91f8 反汇编确认）：
+//     dict[name] -> 取 NSData -> luaL_loadstring(L,s) -> lua_pcallk -> 执行
+//   也就是说模块一旦加载过，字典里那一格就被置成 NSNull 占位（防止重复加载）。
+//   => 60s 一次的常规 dump 永远只能看到 NSNull，功能等于没做。
+//
+//   回填时机：脚本侧每 4~5 小时随机 load(name.."=nil")() 重新取模块，
+//   那时服务器回包会 set 真数据；窗口 = 回包线程 set 到 Lua 线程下一次 1s 轮询消费。
+//   => 改为 750ms 高频探针：任一键从 NSNull 变成非空就立即 force 落盘。
+//   探针只做 5 次 objectForKey（O(1)），开销远小于一次日志写。
+
+// 任一现役模块的值已回填就返回 1。
+static int bs_onion_any_ready(uintptr_t base) {
+    void *dp = *(void **)(base + OFF_ONION_DICT);
+    if (!dp) return 0;
+    id d = (__bridge id)dp;
+    if (![d isKindOfClass:[NSDictionary class]]) return 0;
+    for (int i = 0; i < 5; i++) {
+        @autoreleasepool {
+            id k = [NSString stringWithUTF8String:k_probe_names[i]];
+            id v = [d objectForKey:k];
+            if (!v || [v isKindOfClass:[NSNull class]]) continue;
+            if ([v isKindOfClass:[NSData class]]) {
+                if ([(NSData *)v length] > 0) return 1;
+            } else if ([v isKindOfClass:[NSString class]]) {
+                if ([(NSString *)v length] > 0) return 1;
+            } else {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static void *bs_moddump_thread(void *arg) {
     uintptr_t base = (uintptr_t)arg;
-    // ★ 首轮等 60s：产品要先建 lua_State / 收下发，太早跑只能 dump 到空字典。
-    sleep(60);
+    time_t last_full = 0;
+    int caught = 0;
+    sleep(20);          // 比 60s 早：重载窗口可能在启动后很早出现
     for (;;) {
-        bs_dump_onion_dict(base, 0);
-        sleep(60);
+        @autoreleasepool {
+            int ready = 0;
+            @try { ready = bs_onion_any_ready(base); }
+            @catch (NSException *e) { ready = 0; }
+            if (ready) {
+                @try { bs_dump_onion_dict(base, 1); }
+                @catch (NSException *e) {}
+                if (!caught) {
+                    caught = 1;
+                    bs_log("[dump] caught live onion payload -> forced write");
+                }
+            } else {
+                time_t now = time(NULL);
+                if (now - last_full >= 300) {     // 兜底：5 分钟一次常规 dump
+                    last_full = now;
+                    @try { bs_dump_onion_dict(base, 0); }
+                    @catch (NSException *e) {}
+                }
+            }
+        }
+        usleep(750 * 1000);
     }
     return NULL;
 }
