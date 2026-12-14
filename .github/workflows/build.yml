@@ -52,7 +52,7 @@ jobs:
       - name: Sanity strings
         run: |
           strings bs_unlock.dylib | grep -q "keyhunt" || (echo "MISSING keyhunt" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.116" || (echo "MISSING v6.116" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.117" || (echo "MISSING v6.117" && exit 1)
           # ★ v6.101：mach port 阈值重生 + autosvc 强制 OFF->ON 两阶段
           #   动机见源码 v6.101 注释：桩不应答 recv rep key -> 每次连接净残留 ~3.89 port
           #   -> 撞 PORT_SPACE 114727 -> 内核 SIGKILL Agent（App 服务关闭不可自愈）。
@@ -229,7 +229,7 @@ jobs:
           strings bs_unlock_probe.dylib | grep -q "proc] pid=" \
             || (echo "FATAL: probe 版缺进程身份行" && exit 1)
 
-          # v6.116 (2026-12-14 8221 real card): every value is NSNull -> module already consumed.
+          # v6.117 (2026-12-14 8221 real card): every value is NSNull -> module already consumed.
           #   60s poll can never see real payload; reload window is ~1s. Use 750ms probe.
           grep -q "bs_onion_any_ready" bs_unlock.m \
             || (echo "FATAL: high-freq probe removed (NSNull placeholder => never dumps)" && exit 1)
@@ -237,6 +237,22 @@ jobs:
             || (echo "FATAL: caught-live log removed (cannot prove window was hit)" && exit 1)
           strings bs_unlock_probe.dylib | grep -q "caught live onion payload" \
             || (echo "FATAL: probe build missing caught-live log" && exit 1)
+
+          # v6.117 (2026-12-14): candidate-module prober.
+          #   Mechanism: _get_script_request_onion returns the FIRST key whose value is
+          #   [NSNull null] -> auth sends cmd=10 extend for that name. So arming a slot
+          #   IS the request. Must not be optimized away (probe variant only).
+          grep -q "bs_cand_probe_thread" bs_unlock.m \
+            || (echo "FATAL: candidate prober removed (cannot probe server module table)" && exit 1)
+          grep -q "BS_CAND_WAIT_SECS" bs_unlock.m \
+            || (echo "FATAL: candidate wait constant removed" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "cand] arm '" \
+            || (echo "FATAL: probe build missing cand-arm log" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "_probe_result.txt" \
+            || (echo "FATAL: probe build missing result file writer" && exit 1)
+          # 正式版必须**没有**这些字符串（行为零变化）
+          strings bs_unlock.dylib | grep -q "cand] arm '" \
+            && (echo "FATAL: release build must NOT contain candidate prober" && exit 1) || true
 
 
           # ★★★★★ v6.108（2026-12-13 .219 实测）：rep key 必须**延后**发。
@@ -321,7 +337,7 @@ jobs:
           strings bs_unlock.dylib | grep -q "hard-fail CLEARED by center run evidence" || (echo "MISSING v6.66 hard-fail clear on center run" && exit 1)
           # ★ v6.67：func-nil 是本 dylib 唯一允许的自动运行路径
           strings bs_unlock.dylib | grep -q "func-nil EXEMPT: hard-fail bypassed" || (echo "MISSING v6.67 func-nil hard-fail exemption" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.116" || (echo "MISSING v6.115 tag" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.117" || (echo "MISSING v6.115 tag" && exit 1)
           if strings bs_unlock.dylib | grep -q "v6\.99p2"; then echo "STALE: v6.99p2 banner still present" && exit 1; fi
           # ★ v6.96：中控停止同步取证（8235「停了又自己跑」根治，2026-11-24）
           strings bs_unlock.dylib | grep -q "center stop operate captured" || (echo "MISSING v6.96 center-stop sync" && exit 1)
@@ -696,7 +712,7 @@ jobs:
           echo "=== probe variant carries the lock banner + own version tag ==="
           strings bs_unlock_probe.dylib | grep -q "probe-locked build, MODE_UNLOCK not compiled" \
             || (echo "MISSING v6.62 probe-lock banner" && exit 1)
-          strings bs_unlock_probe.dylib | grep -q "v6.116p" || (echo "MISSING v6.115p probe version tag" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "v6.117p" || (echo "MISSING v6.115p probe version tag" && exit 1)
 
           echo "=== full build must NOT carry the lock banner (macro really gated) ==="
           if strings bs_unlock.dylib | grep -q "probe-locked build"; then

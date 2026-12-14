@@ -1141,9 +1141,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.116p"
+  #define BS_DYLIB_VER     "v6.117p"
 #else
-  #define BS_DYLIB_VER     "v6.116"
+  #define BS_DYLIB_VER     "v6.117"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -8293,6 +8293,165 @@ static void *bs_moddump_thread(void *arg) {
     return NULL;
 }
 
+// ---------------------------------------------------------------- v6.117 候选模块探测
+// 依据（2026-12-14 8221 真卡反汇编 + agent.log 实证）：
+//   _get_script_request_onion (0x46d4) 遍历 _g_onion_data_dict(0x532c0)，返回
+//   **第一个 value == [NSNull null] 的 key** → _g_auth_onion_name(0x53118)
+//   → _bb_run_auth 发 cmd=10 extend → 回包 _set_script_onion_data(name,code)。
+//   agent.log 实拍：extend 是**独立短连接**（connect → 请求 → 回 → close），
+//   平均 17s 一轮 ⇒ 塞进字典的空槽平均 17s 内必被请求一次。
+//   ⇒ 探测 = 把候选名以 [NSNull null] 塞进字典，等服务器回填，看值是否变非空。
+//
+// 关键约束（否则探测永不生效）：get_script_request_onion 只返回**第一个**空槽。
+//   现役 5 个 key 全是 NSNull，候选排在其后会被永久饿死 ⇒ 探测期间必须先把
+//   其它空槽临时摘掉，结束再原样塞回 NSNull（只影响"待请求"标记，不动真值）。
+//
+// 边界：只在 probe-locked 变体里起（正式版行为零变化）；命中则保留真值给脚本用；
+//      未命中立即摘槽归还，不让 auth 状态机空转。
+static const char *const k_cand_names[] = {
+    "check_goto_nextmap5",      // csws lua_17 引用 10 次、全包 0 定义，从未进过字典 ★首选
+    "task_func",                // lua_18/19 有 `if task_func ~= nil` —— 典型可选模块写法
+    "boss_refresh_func",        // lua_15 有 nil 判断
+    "over_func",                // lua_18 有 nil 判断
+    "goto_func",                // lua_17 直接调用但全包无定义
+    "goto_map_func",            // lua_15 直接调用但全包无定义
+    "check_attack_monster2",    // 本地已有同名函数；试探服务器是否另有一份
+    "open_backpack_goods",      // 厂商捡包/存仓族
+    "operate_clear_backpack",
+    "operate_store_goods"
+};
+#define BS_CAND_N ((int)(sizeof(k_cand_names) / sizeof(k_cand_names[0])))
+#define BS_CAND_WAIT_SECS 30    // 覆盖 17s 平均周期 + 抖动余量
+
+static void bs_cand_record(const char *name, int hit, unsigned long len) {
+    @autoreleasepool {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm createDirectoryAtPath:@(MOD_DUMP_DIR)
+      withIntermediateDirectories:YES attributes:nil error:nil];
+        FILE *f = fopen(MOD_DUMP_DIR "/_probe_result.txt", "a");
+        if (!f) return;
+        time_t now = time(NULL);
+        struct tm tmv;
+        localtime_r(&now, &tmv);
+        fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d\t%-24s\t%s\t%lu\n",
+                tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                tmv.tm_hour, tmv.tm_min, tmv.tm_sec,
+                name, hit ? "HIT" : "MISS", len);
+        fclose(f);
+    }
+}
+
+static void *bs_cand_probe_thread(void *arg) {
+    uintptr_t base = (uintptr_t)arg;
+
+    // ★ 必须是 Agent 进程：dylib 同时被 App 与 Agent 加载，App 侧 OFF_ONION_DICT
+    //   指向的是 App 自己的镜像，那里没有这个编译器全局 —— 解引用会 BAD_ACCESS
+    //   （@try 拦不住 SIGSEGV）。8221 实测进程名 BetaScreenTYMDESUJCX8TAgent。
+    {
+        const char *pn = [[[NSProcessInfo processInfo] processName] UTF8String];
+        if (!pn || !strstr(pn, "Agent")) {
+            bs_log("[cand] skip: not agent process (%s)", pn ? pn : "?");
+            return NULL;
+        }
+    }
+
+    sleep(40);                  // 让 auth 先跑完首轮（login→key→extend→order）
+    int hits = 0, tried = 0;
+
+    // ── 临时摘掉其它空槽，保证候选是"唯一的 NSNull"，否则永远轮不到它
+    NSMutableArray *parked = [NSMutableArray array];
+    {
+        @autoreleasepool {
+            void *dp = *(void **)(base + OFF_ONION_DICT);
+            if (!dp) { bs_log("[cand] dict null, abort"); return NULL; }
+            id d = (__bridge id)dp;
+            if (![d isKindOfClass:[NSMutableDictionary class]]) {
+                bs_log("[cand] dict not mutable, abort"); return NULL;
+            }
+            @try {
+                for (id k in [d allKeys]) {
+                    if ([d objectForKey:k] == [NSNull null]) [parked addObject:k];
+                }
+                for (id k in parked) [d removeObjectForKey:k];
+            } @catch (NSException *e) {
+                bs_log("[cand] park failed: %s", [[e reason] UTF8String]);
+            }
+            bs_log("[cand] start: %d candidates, parked %lu empty slots",
+                   BS_CAND_N, (unsigned long)[parked count]);
+        }
+    }
+
+    for (int i = 0; i < BS_CAND_N; i++) {
+        @autoreleasepool {
+            void *dp = *(void **)(base + OFF_ONION_DICT);
+            if (!dp) break;
+            id d = (__bridge id)dp;
+            if (![d isKindOfClass:[NSMutableDictionary class]]) break;
+
+            NSString *k = [NSString stringWithUTF8String:k_cand_names[i]];
+            id old = nil;
+            @try { old = [d objectForKey:k]; } @catch (NSException *e) { old = nil; }
+            if (old && ![old isKindOfClass:[NSNull class]]) {       // 本来就已经有货
+                unsigned long len = [old respondsToSelector:@selector(length)]
+                                    ? (unsigned long)[old length] : 0;
+                bs_log("[cand] '%s' already filled len=%lu", k_cand_names[i], len);
+                bs_cand_record(k_cand_names[i], 1, len);
+                hits++; tried++;
+                continue;
+            }
+
+            tried++;
+            @try { [d setObject:[NSNull null] forKey:k]; }
+            @catch (NSException *e) {
+                bs_log("[cand] '%s' arm failed: %s", k_cand_names[i], [[e reason] UTF8String]);
+                continue;
+            }
+            bs_log("[cand] arm '%s' (#%d) awaiting extend reply", k_cand_names[i], i + 1);
+
+            id v = nil;
+            for (int t = 0; t < BS_CAND_WAIT_SECS; t++) {
+                sleep(1);
+                @try { v = [d objectForKey:k]; } @catch (NSException *e) { v = nil; }
+                if (v && ![v isKindOfClass:[NSNull class]]) break;
+                v = nil;
+            }
+            if (v) {
+                unsigned long len = [v respondsToSelector:@selector(length)]
+                                    ? (unsigned long)[v length] : 0;
+                bs_log("[cand] HIT '%s' len=%lu -> dump", k_cand_names[i], len);
+                bs_cand_record(k_cand_names[i], 1, len);
+                hits++;
+                @try { bs_dump_onion_dict(base, 1); } @catch (NSException *e) {}
+                // 保留真值：脚本可能正等着用
+            } else {
+                bs_log("[cand] MISS '%s' -> release slot", k_cand_names[i]);
+                bs_cand_record(k_cand_names[i], 0, 0);
+                @try { [d removeObjectForKey:k]; } @catch (NSException *e) {}
+                sleep(2);
+            }
+        }
+    }
+
+    // ── 归还空槽：恢复成 NSNull（原本就是占位，恢复即等价）
+    {
+        @autoreleasepool {
+            void *dp = *(void **)(base + OFF_ONION_DICT);
+            if (dp) {
+                id d = (__bridge id)dp;
+                if ([d isKindOfClass:[NSMutableDictionary class]]) {
+                    @try {
+                        for (id k in parked) {
+                            if (![d objectForKey:k]) [d setObject:[NSNull null] forKey:k];
+                        }
+                    } @catch (NSException *e) {}
+                }
+            }
+        }
+    }
+    bs_log("[cand] done: %d/%d hit, %d tried", hits, BS_CAND_N, tried);
+    return NULL;
+}
+
 // ---------------------------------------------------------------- 看门狗
 // ★ v6.24d：读文件尾部并统计 needle 出现次数（近因签名判定；只读，不挑格式）
 // ★ v6.24h：崩溃证据落盘 marker —— agent.log 在 App 重启时会被轮转清空
@@ -13957,6 +14116,18 @@ static void *bs_bootstrap(void *arg) {
                 pthread_detach(tmd);
             } else {
                 bs_log("[dump] moddump thread create failed");
+            }
+        }
+
+        // ★★★★★ v6.117：候选模块探测（只在 probe-locked 变体里起）。
+        //   正式版 BS_PROBE_LOCKED_=0 ⇒ 整段被编译期消除，行为零变化。
+        //   依据见 bs_cand_probe_thread 上方注释：把空槽塞进字典就能让 auth 去点菜。
+        if (BS_PROBE_LOCKED_) {
+            pthread_t tcd;
+            if (pthread_create(&tcd, NULL, bs_cand_probe_thread, (void *)g_base) == 0) {
+                pthread_detach(tcd);
+            } else {
+                bs_log("[cand] probe thread create failed");
             }
         }
 
