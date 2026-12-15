@@ -1141,9 +1141,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.118p"
+  #define BS_DYLIB_VER     "v6.120p"
 #else
-  #define BS_DYLIB_VER     "v6.118"
+  #define BS_DYLIB_VER     "v6.120"
 #endif
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
@@ -1470,6 +1470,15 @@ static int           g_note_boot        = 0;   // 0=本次启动还没清过场
 // ★★★★★ v6.50：记住上次推送时包里的「运行状态位」[7] —— 该位一变就必须补推一包，
 //   否则中控「运行」列会停在旧值（原厂状态包并不是每次运行状态变化都发）。
 static int           g_note_lastrun     = -1;  // -1 = 还没推过
+// ★★★★★ v6.120（2026-12-15 用户定策）：卡密冻结态上报中控。
+//   需求：设备被云端冻结时，中控那一行要显示「授权=未授权 + 备注=冻结中」。
+//   来源：bs_card_login 心跳返回业务码 code=2（云端 /api/client/login「卡密已冻结」）
+//         → 置 g_card_frozen=1；解冻后 code=0（或 /hb code=0）→ 清 0。
+//   备注由 bs_center_note_tick 推 0x07 状态包：[7]=1(未授权) + [8:12]=0 + [21:]="冻结中"，
+//   同文案 300s 保底重推（原厂 ≤21B 状态包会清备注）。解冻后发 21B 空备注包 + [7]=0 +
+//   顺延后的 expire，把授权/到期/备注三列一起恢复。
+static volatile int  g_card_frozen    = 0;     // 1=卡已被云端冻结（登录 code=2）
+static int           g_note_last_unauth = 0;   // 上次成功推送时 [7] 的授权位（0=已授权）
 static volatile int  g_card_blocked   = 0;     // 1=封禁（未激活/过期/冻结/绑他机/宽限耗尽）
 // ★★★★★ v6.77：**跨项目标志**（盘上 beta.so ≠ 卡密项目）。
 //   与 g_card_blocked 严格区分：
@@ -4992,6 +5001,11 @@ static int bs_hb_ping(uintptr_t base) {
                                 bs_log("[hb] * cloud code=0 expire=%ld -> shadow vendor auth",
                                        hbexp);
                                 g_card_expire = hbexp;
+                            }
+                            if (g_card_frozen) {
+                                g_card_frozen = 0;
+                                g_note_force  = 1;
+                                bs_log("[card] unfrozen (hb code=0) -> restore center");
                             }
                             bs_sync_vendor_expire();
                             bs_sync_vendor_auth_state(1);
@@ -13249,9 +13263,10 @@ static int bs_center_note_send(const char *ip, const char *note) {
     //
     //   ★ 若将来确需让中控「运行」列跟真实运行态，应走别的方式（例如不干预、
     //     让原厂包生效），**绝不能复用 [7]** —— 那是授权位。
-    pkt[7] = 0x00;                            // [7] 授权状态：0=已授权（恒 0，勿动）
-    uint32_t exp = (uint32_t)(g_card_expire > 0 ? g_card_expire : 0);
-    memcpy(pkt + 8, &exp, 4);                 // [8:12] 授权到期
+    int frozen = (g_card_frozen && g_card_cur[0]) ? 1 : 0;
+    pkt[7] = frozen ? 0x01 : 0x00;            // [7] 授权状态：0=已授权 / 1=未授权（v6.120 冻结时置 1）
+    uint32_t exp = (uint32_t)(!frozen && g_card_expire > 0 ? g_card_expire : 0);
+    memcpy(pkt + 8, &exp, 4);                 // [8:12] 授权到期（冻结时清 0）
     pkt[12] = 0x01; pkt[13] = 0x02;           // [12][13] 固定
     pkt[20] = 0x01;                           // [20]   固定
     if (nl) memcpy(pkt + 21, note, nl);       // [21:]  备注
@@ -13397,17 +13412,21 @@ static void bs_center_note_tick(void) {
     long now = (long)time(NULL);
 
     /* ★ v6.52：唯一的文案来源 = 冲突记忆。g_note_cf_card 非空 ⇒ 还在冲突态，
-       它的三个清除点就是「解除」，不需要再看 30 分钟窗口，也不需要 verdict_ok。 */
+       它的三个清除点就是「解除」，不需要再看 30 分钟窗口，也不需要 verdict_ok。
+       ★ v6.120：第二类文案 = 卡密冻结（g_card_frozen）→ 备注「冻结中」，同时 [7]=1。 */
+    int frozen  = (g_card_frozen && g_card_cur[0] && !g_note_cf_card[0]) ? 1 : 0;
     char note[256] = "";
     if (g_note_cf_card[0]) {
         snprintf(note, sizeof(note),
                  "卡密冲突:%.16s 已被其他设备绑定,已拒绝%s",
                  g_note_cf_card,
                  g_card_cur[0] ? " (本机卡不受影响)" : "");
+    } else if (frozen) {
+        snprintf(note, sizeof(note), "冻结中");
     }
 
     int runnow  = bs_center_run_flag();
-    int changed = strcmp(note, g_note_last) != 0;
+    int changed = strcmp(note, g_note_last) != 0 || frozen != g_note_last_unauth;
 
     if (note[0]) {
         /* 冲突态：变了一秒内就发；同文案 300s 保底（原厂会把备注清掉） */
@@ -13422,12 +13441,13 @@ static void bs_center_note_tick(void) {
     int rc = bs_center_note_send(ip, note);
     if (rc == 0) {
         if (changed || !note[0])
-            bs_log("[note] -> %s:%d  %s (run=%d)", ip, g_noteport,
-                   note[0] ? note : "(clear remark)", runnow);
+            bs_log("[note] -> %s:%d  %s (run=%d unauth=%d)", ip, g_noteport,
+                   note[0] ? note : "(clear remark)", runnow, frozen);
         snprintf(g_note_last, sizeof(g_note_last), "%s", note);
         g_note_ts      = now;
         g_note_force   = 0;
         g_note_lastrun = runnow;
+        g_note_last_unauth = frozen;
         g_note_boot    = 1;                  // ★ v6.52：本次启动已清过场
     } else if ((now - g_note_ts) > 30) {
         /* 发送失败也必须重试：旧版只在 120s 后重试一次就放弃，
@@ -13741,6 +13761,7 @@ static void *bs_cardwatch(void *arg) {
                     g_note_cf_evt     = 0;
                     g_note_cf_sent    = 0;
                     g_note_force      = 1;          // 15s 内把备注改成当前真实状态
+                    g_card_frozen     = 0;          // ★ v6.120 新卡激活成功 → 不再是冻结态
                     bs_log("[note] conflict cleared by new card -> repush center note");
                     last_check       = now;         // ★ v6.42h 刚激活过，本拍不必再心跳
                     bs_card_cache_save();
@@ -13837,8 +13858,20 @@ static void *bs_cardwatch(void *arg) {
         if (have_card && g_card_cur[0] && now - last_check >= g_cardtick) {
             long rc = bs_card_login(g_card_cur, 0);   // ★ v6.23s 心跳不带 act
             if (rc == 0) {
+                if (g_card_frozen) {
+                    g_card_frozen = 0;
+                    g_note_force  = 1;
+                    bs_log("[card] unfrozen (code=0) -> restore center");
+                }
                 bs_card_cache_save();
             } else if (rc > 0) {
+                if (rc == 2) {
+                    if (!g_card_frozen)
+                        bs_log("[card] frozen (code=2) -> report center");
+                    g_card_frozen = 1;
+                } else {
+                    g_card_frozen = 0;
+                }
                 // ★ v6.23s：本机卡被其他设备接管（code=7）→ 拉黑+清卡，
                 //   静默停脚本等新输入；与冻结/过期不同（那些保留 g_card_cur
                 //   以便解冻后自动恢复），接管必须停试防互抢振荡
