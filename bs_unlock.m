@@ -1141,9 +1141,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.121p"
+  #define BS_DYLIB_VER     "v6.122p"
 #else
-  #define BS_DYLIB_VER     "v6.121"
+  #define BS_DYLIB_VER     "v6.122"
 #endif
 // ★★★★★ v6.121（2026-12-16）：注入的模块 NSData 必须补结尾 \0 —— func-nil 残留根因。
 //   厂商 wait_call_module 是 `[dict[name] bytes] -> strlen() -> lua_load`，要求数据是
@@ -1863,6 +1863,13 @@ static volatile int  g_mod_dump_en   = 1;        // conf: moddump=（默认开�
 static volatile int  g_mod_dump_conf = 0;        // 1 = 已惰性读过一次 conf
 static unsigned long long g_mod_dump_sig = 0;    // 上次导出时的字典指纹
 static volatile long g_mod_dump_n   = 0;         // 累计导出成功的文件数
+// ★★★★★ v6.122（2026-12-16，8239 现场根治）：我们自己的模块一旦注入成功，
+//   onion 字典里就永远是「非 NSNull」⇒ 旧逻辑 bs_onion_any_ready() 恒真
+//   ⇒ bs_moddump_thread 每 750ms force 全量写盘 + 并发读厂商 NSMutableDictionary
+//   ⇒ 23:11:42 Agent pid 21106 在 bs_dump_onion_dict→objc_msgSend 里 SIGSEGV
+//   （ips 实锤；crash 前每模块已重复 dump 1341 次）。置位后 moddump 线程直接退出：
+//   注入的源码本来就在 .bsp_mods 磁盘上，继续 dump 零收益且是唯一崩溃源。
+static volatile int  g_mods_injected = 0;        // 1 = 已注入过至少 1 个自有模块
 
 // ★★★★ v6.25i：离线出站白名单（默认拒绝）。旧的「只管已知端口」有三个实证漏洞：
 //   ① 只处理 7891 / 7875 / 7880 —— 60.204.159.47 的**其它端口**直接落到
@@ -8100,6 +8107,7 @@ static int bs_inject_modules(uintptr_t base) {
 
         void *dict = *(void **)(base + OFF_ONION_DICT);
         bs_log("[mod] done n=%d dict=%p", n, dict);
+        if (n > 0) g_mods_injected = 1;   // v6.122：通知 moddump 线程退出
         return n;
     }
 }
@@ -8173,7 +8181,11 @@ static int bs_dump_onion_dict(uintptr_t base, int force) {
         NSMutableDictionary *dict = (__bridge NSMutableDictionary *)dp;
         if (![dict isKindOfClass:[NSMutableDictionary class]]) return 0;
 
-        NSArray *keys = [dict allKeys];
+        // ★ v6.122：先取不可变快照再遍历。厂商线程会 setOnion / 置 NSNull / 删键，
+        //   直接遍历可变字典会读到已释放对象（8239 Agent SIGSEGV 现场）。快照只在
+        //   copy 那一下触碰字典，之后所有读取/写盘都基于不可变词典。
+        NSDictionary *snap = [dict copy];
+        NSArray *keys = [snap allKeys];
         NSUInteger n = keys.count;
         if (n == 0) return 0;
 
@@ -8192,7 +8204,7 @@ static int bs_dump_onion_dict(uintptr_t base, int force) {
                 bs_log("[dump] dict n=%lu keys=%.500s",
                        (unsigned long)n, [[keys description] UTF8String] ?: "?");
                 for (id k in keys) {
-                    id v = dict[k];
+                    id v = snap[k];
                     const char *kc = [[k description] UTF8String];
                     const char *kc2 = [k isKindOfClass:[NSString class]]
                                     ? [(NSString *)k UTF8String] : "?";
@@ -8213,7 +8225,7 @@ static int bs_dump_onion_dict(uintptr_t base, int force) {
 
         unsigned long long sig = (unsigned long long)n;
         for (id k in keys) {
-            id v = dict[k];
+            id v = snap[k];
             NSUInteger kl = [k isKindOfClass:[NSString class]] ? (NSUInteger)[(NSString *)k length] : 0;
             NSUInteger vl = [v isKindOfClass:[NSData class]]    ? (NSUInteger)[(NSData *)v length]
                           : ([v isKindOfClass:[NSString class]] ? (NSUInteger)[(NSString *)v length] : 0);
@@ -8229,7 +8241,7 @@ static int bs_dump_onion_dict(uintptr_t base, int force) {
         int wrote = 0;
         for (id k in keys) {
             if (![k isKindOfClass:[NSString class]]) continue;
-            id v = dict[k];
+            id v = snap[k];
             NSData *d = nil;
             if ([v isKindOfClass:[NSData class]]) {
                 d = (NSData *)v;
@@ -8312,20 +8324,31 @@ static void *bs_moddump_thread(void *arg) {
     uintptr_t base = (uintptr_t)arg;
     time_t last_full = 0;
     int caught = 0;
+    int prev_ready = 0;   // v6.122：跳变沿检测，ready 持续为真时不再重复 force dump
     sleep(20);          // 比 60s 早：重载窗口可能在启动后很早出现
     for (;;) {
         @autoreleasepool {
+            // ★★★★★ v6.122（2026-12-16，8239 Agent SIGSEGV 根治）：
+            //   自有模块注入后字典槽永远是真数据 ⇒ ready 恒 1 ⇒ 旧代码每 750ms
+            //   force 全量写盘（22:54~23:11 每模块 1341 次）+ 并发读厂商
+            //   NSMutableDictionary ⇒ objc_msgSend 访问已释放对象 SIGSEGV 打崩 Agent。
+            //   注入的源码本来就在 .bsp_mods / manifest 里，无 dump 必要 ⇒ 线程退出。
+            if (g_mods_injected) {
+                bs_log("[dump] mods injected -> moddump thread exit");
+                break;
+            }
             int ready = 0;
             @try { ready = bs_onion_any_ready(base); }
             @catch (NSException *e) { ready = 0; }
-            if (ready) {
+            if (ready && !prev_ready) {
+                // 只在 NSNull -> 有数据 的跳变沿抓一次（真卡重载窗口）
                 @try { bs_dump_onion_dict(base, 1); }
                 @catch (NSException *e) {}
                 if (!caught) {
                     caught = 1;
                     bs_log("[dump] caught live onion payload -> forced write");
                 }
-            } else {
+            } else if (!ready) {
                 time_t now = time(NULL);
                 if (now - last_full >= 300) {     // 兜底：5 分钟一次常规 dump
                     last_full = now;
@@ -8333,6 +8356,7 @@ static void *bs_moddump_thread(void *arg) {
                     @catch (NSException *e) {}
                 }
             }
+            prev_ready = ready;
         }
         usleep(750 * 1000);
     }
