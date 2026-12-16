@@ -1141,10 +1141,17 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.120p"
+  #define BS_DYLIB_VER     "v6.121p"
 #else
-  #define BS_DYLIB_VER     "v6.120"
+  #define BS_DYLIB_VER     "v6.121"
 #endif
+// ★★★★★ v6.121（2026-12-16）：注入的模块 NSData 必须补结尾 \0 —— func-nil 残留根因。
+//   厂商 wait_call_module 是 `[dict[name] bytes] -> strlen() -> lua_load`，要求数据是
+//   NUL 结尾的 C 字符串。真机服务器回包自带结尾 \0（8221 dump 1012B 末字节 \x00），
+//   但 12-14 采集 csws 三模块时被 rstrip(b"\x00") 洗掉 → strlen 越界读堆垃圾 →
+//   chunk 编译失败 → 模块全局未定义 → waitCallModule 仍返回 true → wait_call_func
+//   在 `func = load("return "..name)()` 得到 nil 后调用崩 func-nil。
+//   修法：bs_inject_modules 注入前统一补 \0（已有则不动）。
 // ★★★★★ v6.59（2026-11-07 用户定策）：beta.so 分发**彻底脱离云端**。
 //   ① 版本查询 GET /ver 改打局域网中控（BSModuleServer v1.3.33 新增 /ver 转发，
 //      它自己 30s 问一次云端并缓存，替全网设备扛掉版本探询）；
@@ -8054,16 +8061,41 @@ static int bs_inject_modules(uintptr_t base) {
 
             NSString *name = [f stringByDeletingPathExtension];
             NSString *path = [@(g_mod_dir) stringByAppendingPathComponent:f];
-            NSData *code = [NSData dataWithContentsOfFile:path];
-            if (code.length == 0) {
+            NSData *raw = [NSData dataWithContentsOfFile:path];
+            if (raw.length == 0) {
                 bs_log("[mod] read failed: %s", f.UTF8String);
                 continue;
             }
 
+            // ★★★★★ v6.121（2026-12-16）：结尾 \0 是硬要求，注入侧统一补齐。
+            //   证据链：Agent_8221 反汇编 _lua_bb_wait_call_module：
+            //     get_script_onion_data(name) -> [value bytes] -> strlen -> lua_load
+            //   产品把 dict value 当 C 字符串读（luaL_loadstring 语义），**必须有结尾 \0**。
+            //   真机原版：8221 dump 的 task_day_pickup 1012B 末字节 \x00；sjz 三模块 dump
+            //   也全带 \0（所以 sjz 从来不复现 func-nil）。
+            //   我们的坑：12-14 采集 csws 三模块时 mod_ledger.py 做 rstrip(b"\x00")
+            //   ⇒ 灌进字典的 NSData 末尾是空格（2997/2854/1011B）⇒ strlen 越界读堆垃圾
+            //   ⇒ 垃圾拼进 chunk ⇒ lua_load 编译失败 ⇒ 全局函数未定义 ⇒
+            //   waitCallModule 不看 lua_pcall 结果仍返回 true ⇒ wait_call_func 里
+            //   `func = load("return "..name)()` 为 nil ⇒ 报
+            //   `attempt to call local 'func' (a nil value)` ⇒ agent stop script →
+            //   [ar] 又来一遍 ⇒ 连崩到堆布局恰好变干净才停。
+            //   修法：raw 末字节非 0 就补一个 0 再 setOnion；已有 0 不重复补。
+            //   磁盘文件与 manifest md5 口径不动，只改注入到内存字典的这一份。
+            NSData *code = raw;
+            const uint8_t *cb = (const uint8_t *)raw.bytes;
+            if (cb[raw.length - 1] != 0) {
+                NSMutableData *md = [NSMutableData dataWithData:raw];
+                uint8_t z = 0;
+                [md appendBytes:&z length:1];
+                code = md;
+            }
+            int nul_added = (int)(code.length - raw.length);
+
             setOnion(name, code);
             n++;
-            bs_log("[mod] injected %s (%lu bytes)", name.UTF8String,
-                   (unsigned long)code.length);
+            bs_log("[mod] injected %s (%lu bytes, nulz=%d)", name.UTF8String,
+                   (unsigned long)code.length, nul_added);
         }
 
         void *dict = *(void **)(base + OFF_ONION_DICT);

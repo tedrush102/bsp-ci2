@@ -52,7 +52,7 @@ jobs:
       - name: Sanity strings
         run: |
           strings bs_unlock.dylib | grep -q "keyhunt" || (echo "MISSING keyhunt" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.120" || (echo "MISSING v6.120" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.121" || (echo "MISSING v6.120" && exit 1)
           # ★ v6.101：mach port 阈值重生 + autosvc 强制 OFF->ON 两阶段
           #   动机见源码 v6.101 注释：桩不应答 recv rep key -> 每次连接净残留 ~3.89 port
           #   -> 撞 PORT_SPACE 114727 -> 内核 SIGKILL Agent（App 服务关闭不可自愈）。
@@ -229,6 +229,16 @@ jobs:
           strings bs_unlock_probe.dylib | grep -q "proc] pid=" \
             || (echo "FATAL: probe 版缺进程身份行" && exit 1)
 
+          # v6.121 (2026-12-16): NUL-terminated module payload in onion dict.
+          #   Root cause of the remaining func-nil crashes: wait_call_module does
+          #   [value bytes] -> strlen -> lua_load; an injected NSData without trailing 0
+          #   makes strlen run past the buffer -> garbage appended -> chunk fails to compile
+          #   -> module global never defined -> waitCallModule still returns true ->
+          #   wait_call_func crashes on `func = load("return "..name)()` (nil).
+          #   Genuine card dumps all carry the trailing NUL (1012B vs 1011B stripped).
+          grep -q "nulz=%d" bs_unlock.m             || (echo "FATAL: v6.121 NUL-terminate fix removed from bs_inject_modules" && exit 1)
+          strings bs_unlock.dylib | grep -q "bytes, nulz=%d"             || (echo "MISSING v6.121 nulz log (NUL-terminate fix compiled out?)" && exit 1)
+
           # v6.120 (2026-12-15): frozen-card center report -> auth=unauthorized + remark=buzhong
           #   dylib must keep the frozen state machine + its ASCII transition logs in the full build
           grep -q "g_card_frozen" bs_unlock.m || (echo "FATAL: frozen flag removed" && exit 1)
@@ -349,7 +359,7 @@ jobs:
           strings bs_unlock.dylib | grep -q "hard-fail CLEARED by center run evidence" || (echo "MISSING v6.66 hard-fail clear on center run" && exit 1)
           # ★ v6.67：func-nil 是本 dylib 唯一允许的自动运行路径
           strings bs_unlock.dylib | grep -q "func-nil EXEMPT: hard-fail bypassed" || (echo "MISSING v6.67 func-nil hard-fail exemption" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.120" || (echo "MISSING v6.120 tag" && exit 1)
+          strings bs_unlock.dylib | grep -q "v6.121" || (echo "MISSING v6.120 tag" && exit 1)
           if strings bs_unlock.dylib | grep -q "v6\.99p2"; then echo "STALE: v6.99p2 banner still present" && exit 1; fi
           # ★ v6.96：中控停止同步取证（8235「停了又自己跑」根治，2026-11-24）
           strings bs_unlock.dylib | grep -q "center stop operate captured" || (echo "MISSING v6.96 center-stop sync" && exit 1)
@@ -724,7 +734,7 @@ jobs:
           echo "=== probe variant carries the lock banner + own version tag ==="
           strings bs_unlock_probe.dylib | grep -q "probe-locked build, MODE_UNLOCK not compiled" \
             || (echo "MISSING v6.62 probe-lock banner" && exit 1)
-          strings bs_unlock_probe.dylib | grep -q "v6.120p" || (echo "MISSING v6.120p probe version tag" && exit 1)
+          strings bs_unlock_probe.dylib | grep -q "v6.121p" || (echo "MISSING v6.120p probe version tag" && exit 1)
 
           echo "=== full build must NOT carry the lock banner (macro really gated) ==="
           if strings bs_unlock.dylib | grep -q "probe-locked build"; then
