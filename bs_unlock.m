@@ -9132,13 +9132,9 @@ static void bs_laststop_snap(uint8_t run, uint64_t st, long sa) {
     }
     snprintf(p, sizeof(p), "%s/.bs_laststop", DATA_DIR);
     int n = snprintf(buf, sizeof(buf),
-        "ts=%ld run=%u st=0x%llx sjz=%ld hb_ok=%d hb_miss=%d hb_max=%d
-"
-        "kill_sent=%d kill_resumable=%d kill_ts=%ld kill_age=%ld
-"
-        "--- log tail ---
-%s
-",
+        "ts=%ld run=%u st=0x%llx sjz=%ld hb_ok=%d hb_miss=%d hb_max=%d\n"
+        "kill_sent=%d kill_resumable=%d kill_ts=%ld kill_age=%ld\n"
+        "--- log tail ---\n%s\n",
         (long)time(NULL), (unsigned)run, (unsigned long long)st, sa,
         g_hb_ok, g_hb_miss, g_hb_max,
         g_kill_sent, g_kill_resumable, g_kill_ts,
