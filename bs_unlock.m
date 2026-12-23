@@ -905,7 +905,8 @@ static unsigned g_prj_ver_lo = 0;
 //
 //   ★ v6.1：网络类失败计数容忍（`hbmiss=` 可运行时覆盖），
 //     授权类拒绝（403 / "ok":false）仍**立即**判死，不走计数。
-#define HB_MISS_MAX_DEF  3      // 默认连续失败 N 次判失联（N * tick 秒）
+#define HB_MISS_MAX_DEF  60     // ★ v6.123：默认连续失败 N 次判失联（N * tick 秒）
+                               //   3→60：设备常遇到 30~60min 断网，3×60s 太短被误杀
 #define HB_PATH          "/hb"
 
 // ★★★ v6.4：probe 模式（真卡机「密钥 / 版本雷达」）。
@@ -1141,9 +1142,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.122p"
+  #define BS_DYLIB_VER     "v6.123p"
 #else
-  #define BS_DYLIB_VER     "v6.122"
+  #define BS_DYLIB_VER     "v6.123"
 #endif
 // ★★★★★ v6.121（2026-12-16）：注入的模块 NSData 必须补结尾 \0 —— func-nil 残留根因。
 //   厂商 wait_call_module 是 `[dict[name] bytes] -> strlen() -> lua_load`，要求数据是
@@ -3579,6 +3580,11 @@ static void bs_load_conf(void) {
         else if (!strcmp(k, "hbmiss")) {
             // ★ v6.1：心跳失联容忍次数（clamp 到 1..60，防止写出 0 导致误杀）
             int m = atoi(v);
+            if (m < HB_MISS_MAX_DEF) {
+                // ★ v6.123：设备/打包模板里残留 hbmiss=3 不覆盖新默认 60
+                bs_log("[conf] hbmiss=%d < new default %d -> use %d", m, HB_MISS_MAX_DEF, HB_MISS_MAX_DEF);
+                m = HB_MISS_MAX_DEF;
+            }
             if (m < 1)  m = 1;
             if (m > 60) m = 60;
             g_hb_max = m;
@@ -9039,6 +9045,108 @@ static int bs_ar_stop_kind(const char *path, long want) {
 ///   ★ v6.54b：带新鲜度 —— 最后 run 事件的时间戳必须在 300s 内。防「App 重启后
 ///   run 标志残留 1」撞上日志尾部几天前的旧中控签名而误武装（0->1 分支每冷启
 ///   必经过一次，残留场景 last_run 初值 0）。解析行首 [Y/M/D H:M:S] 与 now 比。
+// ★★★★★ v6.123（2026-12-23）：令 bs_ar_run_is_center_b 也认「2.0.3 去日志环境」的
+//   中控运行签名。实测 8103（d2fbfa33…）：2.0.3 下 agent.log 只有 78B（`=====V1.2.1=====
+//   / app already run!`），既没有 `begin process operate script msg`，也没有
+//   `agent run script`；而厂商 UI 的「运行」却留了铁证 —— 磁盘 `<prj>.log` 头两行
+//   `====` + 版本号，且 `<prj>_task.log` 出现 `[main] start task`（base64 无，纯文本）。
+//   两个文件都按 mtime 判新鲜（<=300s，与 v6.54b 同口径），版本行必须出现在文件
+//   尾部 4KB 内（防读到几天前的旧 banner 当「刚点运行」）。
+//   只认这两个纯文件证据 → 音量键+/vendor auto-run 仍无 banner，不会误武装。
+static int bs_ar_prj_run_fresh(void) {
+    // 1) <DATA_DIR>/log/<prj>.log 尾 4KB 含 "====" 且带版本行样式（如 2.0.3）
+    const char *prj = (g_prj[0] ? g_prj : "csws");
+    char p1[320], p2[320];
+    snprintf(p1, sizeof(p1), "%s/log/%s.log", DATA_DIR, prj);
+    snprintf(p2, sizeof(p2), "%s/log/%s_task.log", DATA_DIR, prj);
+    time_t now = time(NULL);
+    int banner_fresh = 0, start_fresh = 0;
+    {
+        struct stat st;
+        if (stat(p1, &st) == 0 && now - st.st_mtime <= 300) {
+            int fd = open(p1, O_RDONLY);
+            if (fd >= 0) {
+                long sz = (long)st.st_size, rd = sz > 4096 ? 4096 : sz;
+                char *b = (char *)malloc((size_t)rd + 1);
+                if (b) {
+                    lseek(fd, sz - rd, SEEK_SET);
+                    ssize_t gn = read(fd, b, (size_t)rd);
+                    if (gn > 0) {
+                        b[gn] = 0;
+                        if (strstr(b, "====")) {
+                            /* 版本行：行首时间戳后的 `2.0.3` 或 `2.0.x` 这类短版本串 */
+                            const char *q = b;
+                            while ((q = strstr(q, "INFO ] ")) != NULL) {
+                                q += 8;
+                                if (*q >= '0' && *q <= '9') { banner_fresh = 1; break; }
+                            }
+                        }
+                    }
+                    free(b);
+                }
+                close(fd);
+            }
+        }
+    }
+    {
+        struct stat st;
+        if (stat(p2, &st) == 0 && now - st.st_mtime <= 300) {
+            int fd = open(p2, O_RDONLY);
+            if (fd >= 0) {
+                long sz = (long)st.st_size, rd = sz > 4096 ? 4096 : sz;
+                char *b = (char *)malloc((size_t)rd + 1);
+                if (b) {
+                    lseek(fd, sz - rd, SEEK_SET);
+                    ssize_t gn = read(fd, b, (size_t)rd);
+                    if (gn > 0) {
+                        b[gn] = 0;
+                        if (strstr(b, "[main] start task")) start_fresh = 1;
+                    }
+                    free(b);
+                }
+                close(fd);
+            }
+        }
+    }
+    return (banner_fresh && start_fresh) ? 1 : 0;
+}
+
+/// ★★★★★ v6.123：停机黑匣子 `.bs_laststop` —— 脚本 run 1->0 那一拍落一份快照，
+///   解决「2.0.3 去日志 + bs_unlock.log 滚动快」导致事后无法判断是谁停的。
+///   记录：时刻/run/st/sjz/g_hb_ok/g_hb_miss/g_kill_sent/g_kill_resumable/g_kill_ts
+///         + csws.log 尾 400B（含最后任务行）。
+static void bs_laststop_snap(uint8_t run, uint64_t st, long sa) {
+    char p[320], buf[1200];
+    char logtail[420]; logtail[0] = 0;
+    const char *lp = bs_prj_log_path();
+    int fd = open(lp, O_RDONLY);
+    if (fd >= 0) {
+        struct stat sst;
+        if (fstat(fd, &sst) == 0 && sst.st_size > 0) {
+            long rd = sst.st_size > 400 ? 400 : (long)sst.st_size;
+            lseek(fd, (off_t)(sst.st_size - rd), SEEK_SET);
+            ssize_t gn = read(fd, logtail, (size_t)(rd > 400 ? 400 : rd));
+            if (gn > 0) logtail[gn] = 0;
+        }
+        close(fd);
+    }
+    snprintf(p, sizeof(p), "%s/.bs_laststop", DATA_DIR);
+    int n = snprintf(buf, sizeof(buf),
+        "ts=%ld run=%u st=0x%llx sjz=%ld hb_ok=%d hb_miss=%d hb_max=%d
+"
+        "kill_sent=%d kill_resumable=%d kill_ts=%ld kill_age=%ld
+"
+        "--- log tail ---
+%s
+",
+        (long)time(NULL), (unsigned)run, (unsigned long long)st, sa,
+        g_hb_ok, g_hb_miss, g_hb_max,
+        g_kill_sent, g_kill_resumable, g_kill_ts,
+        g_kill_ts ? (long)(time(NULL) - g_kill_ts) : -1L, logtail);
+    int wf = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (wf >= 0) { if (n > 0) (void)!write(wf, buf, (size_t)n); close(wf); }
+}
+
 static int bs_ar_run_is_center(const char *path, long want) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return 0;
@@ -9393,7 +9501,8 @@ static void *bs_watchdog(void *arg) {
         //   + re-arm → 19:26 [ar] 把用户停掉的脚本永久接管）。
         if (run) {
             if (bs_us_mark_exists()) {
-                if (bs_ar_run_is_center(DATA_DIR "/log/agent.log", 262144)) {
+                if (bs_ar_run_is_center(DATA_DIR "/log/agent.log", 262144)
+                    || bs_ar_prj_run_fresh()) {
                     bs_us_mark_clear();
                     us_latched = 0;
                     bs_evt("[us] center run=1 -> user-stop gate cleared");
@@ -9424,6 +9533,7 @@ static void *bs_watchdog(void *arg) {
             //   拉起的 bare run 也武装（3246 实证 19:24:11）。冷启恢复场景不受影响：
             //   中控授权过的 armed 落盘 .bs_ar，重启后由 armed restored 分支恢复。
             int c_run = bs_ar_run_is_center(DATA_DIR "/log/agent.log", 262144);
+            if (!c_run) c_run = bs_ar_prj_run_fresh();   // ★ v6.123：2.0.3 去日志环境
             if (c_run) {
                 ar.armed = 1; ar.att = 0; ar.gu = 0; ar.next = 0;
                 ar.hard = 0; ar.hv = 0; ar.vfy = 0; ar.up = 0;   // v6.31：中控点了运行=解除硬失败
@@ -9465,6 +9575,8 @@ static void *bs_watchdog(void *arg) {
         //   禁止后续一切自动 OPER_START。若扫到崩溃签名，下面会撤销该闸门（崩溃优先）。
         //   排除：卡封禁下发的 STOP。（★ v6.24q：原 reload 自停排除条件随 [rl] 移除）
         if (!g_card_blocked && last_run == 1 && run == 0 && !us_latched) {
+            /* ★ v6.123：先落停机黑匣子（谁停的 + csws.log 最后 400B），再往下判归属 */
+            bs_laststop_snap(run, st, bs_file_age(bs_prj_log_path()));
             // ★ v6.24l：必须确认「刚才真的在跑」才认定是用户停止。
             //   App 冷启时厂商 run 标志会残留为 1、初始化后掉 0（10-19 08:07 .216 实锤），
             //   那一下也构成 1->0，但 sjz.log 早已停摆 → 不是用户停止，不许落闸门（否则
