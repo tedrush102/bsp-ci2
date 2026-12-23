@@ -8023,7 +8023,7 @@ static void *bs_puller(void *arg) {
                     int m = ++g_hb_miss;
                     g_hb_ok = 0;
                     if (m == 1 || m == g_hb_max) {
-                        bs_log("[pull] offline %d/%d -> NO kill (v6.124 vendor-like), tolerate, keep modules (script stays alive)", m, g_hb_max);
+                        bs_log("[pull] offline %d/%d -> NO kill (v6.124 vendor-like), tolerate, keep modules (transient net loss, will auto-resume), script stays alive", m, g_hb_max);
                     }
                     if (m < g_hb_max) {
                         hb_fast = 1;
