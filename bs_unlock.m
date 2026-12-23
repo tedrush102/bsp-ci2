@@ -1142,9 +1142,9 @@ static unsigned g_prj_ver_lo = 0;
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
 #ifdef BS_PROBE_LOCKED
-  #define BS_DYLIB_VER     "v6.123p"
+  #define BS_DYLIB_VER     "v6.124p"
 #else
-  #define BS_DYLIB_VER     "v6.123"
+  #define BS_DYLIB_VER     "v6.124"
 #endif
 // ★★★★★ v6.121（2026-12-16）：注入的模块 NSData 必须补结尾 \0 —— func-nil 残留根因。
 //   厂商 wait_call_module 是 `[dict[name] bytes] -> strlen() -> lua_load`，要求数据是
@@ -8015,23 +8015,21 @@ static void *bs_puller(void *arg) {
                     g_hb_miss = g_hb_max;      // 让 killswitch 日志里的计数真实
                     bs_killswitch(base, "heartbeat denied");
                 } else {
-                    // ★ 网络类失败（连不上/超时/5xx）：计数容忍，抖动不误杀
+                    // ★★★★★ v6.124（用户指令：与厂商一致，网络类失败永不停脚本）：
+                    //   Network-class /hb failures MUST NOT OPER_STOP. Only authorization rejection
+                    //   (403 / ok:false -> alive<0 branch above) may stop the script.
+                    //   We only mark the device offline, keep modules, and keep probing so the script
+                    //   stays alive no matter how long the outage lasts; once heartbeats return it resumes.
                     int m = ++g_hb_miss;
-                    if (m >= g_hb_max) {
-                        bs_log("[pull] hb lost %d/%d -> kill (keep modules, resumable)", m, g_hb_max);
-                        g_hb_ok = 0;
-                        // ★ v6.39：网络失联只停脚本、保留模块、允许 [ar] 接上（见 bs_killswitch）
-                        bs_killswitch(base, "heartbeat lost (max misses)");
-                        // 保持 g_hb_miss 在阈值，避免死亡期间反复触发 OPER_STOP；
-                        // 恢复时由 bs_hb_ping 的成功分支清零。
-                        hb_fast = 0;        // 已经躺下了，退回正常节奏，别猛刷
-                    } else {
-                        bs_log("[pull] hb miss %d/%d -> tolerate, keep modules",
-                               m, g_hb_max);
-                        // ★★★ v6.39：网络失联期间**快速重试**，不等满 tick。
-                        //   断网恢复后最多等 HB_FAST_SECS(20s) 就能发现，而不是 60s。
-                        //   仅网络类失败、且未达阈值时启用；一旦通过立刻回到 g_tick。
+                    g_hb_ok = 0;
+                    if (m == 1 || m == g_hb_max) {
+                        bs_log("[pull] offline %d/%d -> NO kill (v6.124 vendor-like), keep script+modules", m, g_hb_max);
+                    }
+                    if (m < g_hb_max) {
                         hb_fast = 1;
+                    } else {
+                        hb_fast = 0;
+                        hb_fast_n = 0;
                     }
                 }
             } else {
