@@ -1,0 +1,10 @@
+name: ping
+on:
+  push:
+    branches: [ v130 ]
+  workflow_dispatch:
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hello
