@@ -1177,9 +1177,9 @@ static unsigned g_prj_ver_lo = 0;
 //   与 1.2.x（main 分支，v6.124）同源但版本串独立 ⇒ 中控/云端/日志一眼区分新旧两条线。
 #if defined(BS_V130) && BS_V130
   #ifdef BS_PROBE_LOCKED
-    #define BS_DYLIB_VER     "v7.0.130p"
+    #define BS_DYLIB_VER     "v7.0.131p"
   #else
-    #define BS_DYLIB_VER     "v7.0.130"
+    #define BS_DYLIB_VER     "v7.0.131"
   #endif
 #elif defined(BS_PROBE_LOCKED)
   #define BS_DYLIB_VER     "v6.124p"
@@ -12872,50 +12872,76 @@ static volatile int *g_vend_vt = NULL;
 /// 冲突。改为由 cardwatch 每拍按真实卡状态写入，setter 补丁保留（不破坏厂商流程）。
 static volatile int *g_vend_st = NULL;
 
-/// ★ v6.23b：文本页补丁通道 —— mprotect 对签名 __TEXT 页被内核拒
-///（errno=13，代码签名 W^X 强制），改用 mach_vm_remap OVERWRITE 整页替换
-///（ellekit 同款）：临时页改好字 → 重映射覆盖 → icache 失效。
-static int bs_patch_text_word(uintptr_t va, uint32_t word) {
+// ★★★★★ v7.0.131（2026-12-25 117 实机定论）：文本页补丁通道彻底换掉 vm_remap。
+//   1.3.0 Agent（471392 B / 双 CD sha1+sha256）在 iOS 16.0.2 上的 __TEXT 映射条目带
+//   `permanent`（不可 unmap）属性：用户态 vm_remap(VM_FLAGS_OVERWRITE) 必然在
+//   vm_map_delete 里走 "permanent entry can not be removed" 分支——该分支把条目
+//   protection/max_protection 全清成 VM_PROT_NONE（---/---）后仍返回成功，接着
+//   vm_map_remap_range_allocate 的 lookup 发现条目还在 → 返回 KERN_NO_SPACE(3)。
+//   于是 117 上每次都是：`[card] text patch: vm_remap fail kr=3` → 16K 页变 ---/---
+//   → 紧接着 neutralize_st_setter 读该页指令 → SIGBUS KERN_PROTECTION_FAILURE
+//   （crash 0x1029bf604，region 1029bc000-1029c0000 ---/---）。
+//   1.2.x Agent（单 sha256 CD）条目不是 permanent，所以 vm_remap 老路在 .219 一直能用。
+//
+//   新通道：mach_vm_protect(R|W|VM_PROT_COPY) —— xnu vm_map_protect 见到 VM_PROT_COPY
+//   会以 vmkf_overwrite_immutable=TRUE + copy=TRUE 内部调 vm_map_remap，给 permanent
+//   代码页做一份私有 COW 副本并临时加写权限（= 内核给 mprotect 代码页留的正规口子）；
+//   写完立刻 mach_vm_protect(R|X) 恢复可执行 + icache 失效 + 回读校验。
+//   任何失败都直接返回 -1，**绝不回退 vm_remap**（它在 permanent 页上失败是破坏性的）。
+#ifndef VM_PROT_COPY
+#define VM_PROT_COPY ((vm_prot_t)0x10)
+#endif
+extern kern_return_t mach_vm_protect(vm_map_t target_task,
+                                     mach_vm_address_t address,
+                                     mach_vm_size_t size,
+                                     boolean_t set_maximum,
+                                     vm_prot_t new_protection);
+static int bs_patch_text_bytes(uintptr_t va, const void *src, size_t len) {
+    if (!va || !src || len == 0 || len > 16) return -1;
     mach_port_t self = mach_task_self();
-    // ★ v6.23d：iOS arm64 用户态页大小 = 16KB（不是 4KB！）。
-    //   v6.23c 用 0x1000 对齐 → vm_remap 把非 16K 对齐 dst 向下圆整，
-    //   覆盖整个 16K 页但 tmp 只装了错位 4K → 页内容错乱 SIGILL
-    //   （.45 14:58 实锤：get_agent_activate_card+0 非法指令）。
-    //   必须按 sysconf(_SC_PAGESIZE) 真实页大小对齐/复制/重映射。
+    // ★ v6.23d：iOS arm64 用户态页大小 = 16KB（不是 4KB！）。按真实页大小对齐。
     const vm_size_t PGSZ = (vm_size_t)sysconf(_SC_PAGESIZE);
-    vm_address_t page_a = (vm_address_t)(va & ~((vm_address_t)PGSZ - 1));
-
-    vm_address_t tmp = 0;
-    kern_return_t kr = vm_allocate(self, &tmp, PGSZ, VM_FLAGS_ANYWHERE);
-    if (kr != KERN_SUCCESS) {
-        bs_log("[card] text patch: vm_allocate fail kr=%d", kr);
+    if (PGSZ == 0 || (PGSZ & (PGSZ - 1)) != 0) {
+        bs_log("[card] text patch: bad pagesize %lu va=%p", (unsigned long)PGSZ, (void *)va);
         return -1;
     }
-    memcpy((void *)(uintptr_t)tmp, (const void *)page_a, (size_t)PGSZ);
-    *(volatile uint32_t *)(uintptr_t)(tmp + (va - page_a)) = word;
-
-    // ★ v6.23c：remap 目标页会继承源页保护——先把临时页转成 r-x（写已完成，
-    //   收紧到 RX 是 W^X 允许的方向），否则 remap 后目标页 rw- 不可执行，
-    //   厂商线程一进该页即 SIGBUS（.45 14:48 实锤：get_agent_activate_card
-    //   Instruction Abort, 页 cur=rw-）。
-    if (mprotect((void *)(uintptr_t)tmp, (size_t)PGSZ, PROT_READ | PROT_EXEC) != 0)
-        bs_log("[card] text patch: tmp mprotect RX fail errno=%d", errno);
-
-    vm_address_t dst = page_a;
-    vm_prot_t cur = 0, mx = 0;
-    kr = vm_remap(self, &dst, PGSZ, 0, VM_FLAGS_OVERWRITE,
-                  self, tmp, FALSE, &cur, &mx, VM_INHERIT_COPY);
-    vm_deallocate(self, tmp, PGSZ);
-    if (kr != KERN_SUCCESS) {
-        bs_log("[card] text patch: vm_remap fail kr=%d", kr);
+    uintptr_t page_a = va & ~((uintptr_t)PGSZ - 1);
+    if (va + len > page_a + (uintptr_t)PGSZ) {
+        bs_log("[card] text patch: patch crosses page va=%p len=%lu", (void *)va,
+               (unsigned long)len);
         return -1;
     }
-    // 双保险：目标页恢复 r-x（max=rwx 内收紧必然允许；若 tmp 转换失败这里兜底）
-    if (mprotect((void *)(uintptr_t)page_a, (size_t)PGSZ, PROT_READ | PROT_EXEC) != 0)
-        bs_log("[card] text patch: dst mprotect RX fail errno=%d (cur=%d mx=%d)",
-               errno, cur, mx);
-    sys_icache_invalidate((void *)va, 4);
+    // 写前快照（当前可读；页面读不了说明前面已经出事，别再动它）
+    uint8_t oldb[16];
+    memcpy(oldb, (const void *)va, len);
+
+    kern_return_t kr = mach_vm_protect(self, (mach_vm_address_t)page_a, (mach_vm_size_t)PGSZ,
+                                       FALSE,
+                                       (vm_prot_t)(VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY));
+    if (kr != KERN_SUCCESS) {
+        bs_log("[card] text patch: vm_protect RW|COPY fail kr=%d va=%p -> not patched",
+               kr, (void *)va);
+        return -1;
+    }
+    memcpy((void *)va, src, len);
+    kern_return_t kr2 = mach_vm_protect(self, (mach_vm_address_t)page_a, (mach_vm_size_t)PGSZ,
+                                        FALSE, (vm_prot_t)(VM_PROT_READ | VM_PROT_EXECUTE));
+    if (kr2 != KERN_SUCCESS) {
+        bs_log("[card] text patch: restore RX fail kr=%d va=%p", kr2, (void *)va);
+    }
+    sys_icache_invalidate((void *)va, len);
+    if (memcmp((const void *)va, src, len) != 0) {
+        bs_log("[card] text patch: verify mismatch va=%p", (void *)va);
+        return -1;
+    }
+    bs_log("[card] text patch ok va=%p %02x%02x%02x%02x -> %02x%02x%02x%02x (rx=%d)",
+           (void *)va, oldb[0], oldb[1], oldb[2], oldb[3],
+           (uint8_t)((const uint8_t *)src)[0], (uint8_t)((const uint8_t *)src)[1],
+           (uint8_t)((const uint8_t *)src)[2], (uint8_t)((const uint8_t *)src)[3], kr2);
     return 0;
+}
+static int bs_patch_text_word(uintptr_t va, uint32_t word) {
+    return bs_patch_text_bytes(va, &word, 4);
 }
 
 /// ★ v6.23：中和厂商 set_agent_auth_valid_time（静态 vmaddr 0x10000d94c）。
@@ -12993,30 +13019,13 @@ static void bs_neutralize_st_setter(uintptr_t base) {
 /// x0 = state, x1 = msg(NSString*)。返回 void。
 static void bs_bb_state_hook(int state, void *msg);
 
-/// 生成并安装 16B 绝对跳转桩（复用 16KB 页 vm_remap 通道，一次改整页）。
+/// 生成并安装 16B 绝对跳转桩（★ v7.0.131：改走 vm_protect(COPY) 通道，不再 vm_remap）。
 static int bs_patch_text_quad(uintptr_t va, const uint32_t w[4]) {
-    mach_port_t self = mach_task_self();
-    const vm_size_t PGSZ = (vm_size_t)sysconf(_SC_PAGESIZE);
-    vm_address_t page_a = (vm_address_t)(va & ~((vm_address_t)PGSZ - 1));
-    if (va + 16 > page_a + PGSZ) {
+    if (va + 16 > (va & ~((uintptr_t)sysconf(_SC_PAGESIZE) - 1)) + (uintptr_t)sysconf(_SC_PAGESIZE)) {
         bs_log("[hook] stub crosses page boundary va=%p", (void *)va);
         return -1;
     }
-    vm_address_t tmp = 0;
-    kern_return_t kr = vm_allocate(self, &tmp, PGSZ, VM_FLAGS_ANYWHERE);
-    if (kr != KERN_SUCCESS) { bs_log("[hook] vm_allocate fail kr=%d", kr); return -1; }
-    memcpy((void *)(uintptr_t)tmp, (const void *)page_a, (size_t)PGSZ);
-    memcpy((void *)(uintptr_t)(tmp + (va - page_a)), w, 16);
-    mprotect((void *)(uintptr_t)tmp, (size_t)PGSZ, PROT_READ | PROT_EXEC);
-    vm_address_t dst = page_a;
-    vm_prot_t cur = 0, mx = 0;
-    kr = vm_remap(self, &dst, PGSZ, 0, VM_FLAGS_OVERWRITE,
-                  self, tmp, FALSE, &cur, &mx, VM_INHERIT_COPY);
-    vm_deallocate(self, tmp, PGSZ);
-    if (kr != KERN_SUCCESS) { bs_log("[hook] vm_remap fail kr=%d", kr); return -1; }
-    mprotect((void *)(uintptr_t)page_a, (size_t)PGSZ, PROT_READ | PROT_EXEC);
-    sys_icache_invalidate((void *)va, 16);
-    return 0;
+    return bs_patch_text_bytes(va, w, 16);
 }
 
 /// 记录 agent state 的全局地址（hook 里要用，不能每拍重新算）
