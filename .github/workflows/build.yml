@@ -1,7 +1,9 @@
 name: build-dylibs
 on:
   push:
-    branches: [ main ]
+    # ★ v7.0.130：v130 = 1.3.0 独立适配线（-DBS_V130=1，版本串 v7.0.130/v7.0.130p）。
+    #   main 仍为 1.2.x 现役（v6.124），两条线同源、版本串独立。
+    branches: [ main, v130 ]
 jobs:
   build:
     runs-on: macos-15
@@ -9,8 +11,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build bs_unlock.dylib
         run: |
+          V130=""
+          if [ "${GITHUB_REF##*/}" = "v130" ]; then V130="-DBS_V130=1"; fi
+          echo "branch=${GITHUB_REF##*/} extra=$V130"
           xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -O2 \
-            -miphoneos-version-min=13.0 -framework Foundation -framework Security \
+            -miphoneos-version-min=13.0 -framework Foundation -framework Security  $V130 \
             -install_name @rpath/bs_unlock.dylib \
             bs_unlock.m fishhook.c -o bs_unlock.dylib
           codesign -f -s - bs_unlock.dylib
@@ -20,9 +25,11 @@ jobs:
       #   conf 的 mode 键整体失效 ⇒ 不存在任何可进入 unlock 路径的配置组合。
       - name: Build bs_unlock_probe.dylib (probe-locked variant)
         run: |
+          V130=""
+          if [ "${GITHUB_REF##*/}" = "v130" ]; then V130="-DBS_V130=1"; fi
           xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -O2 \
             -miphoneos-version-min=13.0 -framework Foundation -framework Security \
-            -DBS_PROBE_LOCKED=1 \
+            -DBS_PROBE_LOCKED=1 $V130 \
             -install_name @rpath/bs_unlock.dylib \
             bs_unlock.m fishhook.c -o bs_unlock_probe.dylib
           codesign -f -s - bs_unlock_probe.dylib
@@ -52,7 +59,9 @@ jobs:
       - name: Sanity strings
         run: |
           strings bs_unlock.dylib | grep -q "keyhunt" || (echo "MISSING keyhunt" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.124" || (echo "MISSING v6.122" && exit 1)
+          strings bs_unlock.dylib | grep -qE "v6\.124|v7\.0\.130" || (echo "MISSING version tag (v6.124 / v7.0.130)" && exit 1)
+          strings bs_unlock.dylib | grep -q "\[eng\] agent profile=" || (echo "MISSING v7.0.130 engine offset resolver" && exit 1)
+          strings bs_unlock.dylib | grep -q "self OPER_STOP passthrough" || (echo "MISSING v7.0.130 self-stop suppression" && exit 1)
           # ★ v6.101：mach port 阈值重生 + autosvc 强制 OFF->ON 两阶段
           #   动机见源码 v6.101 注释：桩不应答 recv rep key -> 每次连接净残留 ~3.89 port
           #   -> 撞 PORT_SPACE 114727 -> 内核 SIGKILL Agent（App 服务关闭不可自愈）。
@@ -378,7 +387,7 @@ jobs:
           strings bs_unlock.dylib | grep -q "hard-fail CLEARED by center run evidence" || (echo "MISSING v6.66 hard-fail clear on center run" && exit 1)
           # ★ v6.67：func-nil 是本 dylib 唯一允许的自动运行路径
           strings bs_unlock.dylib | grep -q "func-nil EXEMPT: hard-fail bypassed" || (echo "MISSING v6.67 func-nil hard-fail exemption" && exit 1)
-          strings bs_unlock.dylib | grep -q "v6.124" || (echo "MISSING v6.122 tag" && exit 1)
+          strings bs_unlock.dylib | grep -qE "v6\.124|v7\.0\.130" || (echo "MISSING version tag (v6.124 / v7.0.130)" && exit 1)
           if strings bs_unlock.dylib | grep -q "v6\.99p2"; then echo "STALE: v6.99p2 banner still present" && exit 1; fi
           # ★ v6.96：中控停止同步取证（8235「停了又自己跑」根治，2026-11-24）
           strings bs_unlock.dylib | grep -q "center stop operate captured" || (echo "MISSING v6.96 center-stop sync" && exit 1)
@@ -584,7 +593,7 @@ jobs:
           strings bs_unlock.dylib | grep -q "auth_state %d -> %d (verdict=%s -> center auth column)" || (echo "MISSING auth_state sync log" && exit 1)
           strings bs_unlock.dylib | grep -q "vendor auth_state symbol NOT found" || (echo "MISSING auth_state fallback log" && exit 1)
           # ===== v6.42e（2026-10-29）：厂商每 48s 把 auth_state 写回 0 → 中控闪「已授权」 =====
-          strings bs_unlock.dylib | grep -q "st setter write nop (0xd8fc) -> display ours" || (echo "MISSING st setter nop log" && exit 1)
+          strings bs_unlock.dylib | grep -q "st setter write nop" || (echo "MISSING st setter nop log" && exit 1)
           # ===== v6.42f（2026-10-29）：卡已过期时保留到期时间戳（中控显示「未授权 + 过期时间」）=====
           #   用户拍板：到期列有值 = 绑过卡但过期；空 = 从没绑过 / 被删 / 被接管。
           #   实现：心跳 rc==3 只清 lastok（阻断宽限），expire 保留 → 中控照旧显示哪天过期。
@@ -753,14 +762,14 @@ jobs:
           echo "=== probe variant carries the lock banner + own version tag ==="
           strings bs_unlock_probe.dylib | grep -q "probe-locked build, MODE_UNLOCK not compiled" \
             || (echo "MISSING v6.62 probe-lock banner" && exit 1)
-          strings bs_unlock_probe.dylib | grep -q "v6.124p" || (echo "MISSING v6.124p probe version tag" && exit 1)
+          strings bs_unlock_probe.dylib | grep -qE "v6\.124p|v7\.0\.130p" || (echo "MISSING probe version tag (v6.124p / v7.0.130p)" && exit 1)
 
           echo "=== full build must NOT carry the lock banner (macro really gated) ==="
           if strings bs_unlock.dylib | grep -q "probe-locked build"; then
             echo "FATAL: lock banner leaked into full build (-DBS_PROBE_LOCKED applied globally)" && exit 1
           fi
           # ★ v6.101：断言改为「正式包不能出现任何带 p 后缀的 probe 标签」。
-          if strings bs_unlock.dylib | grep -Eq "v6\.[0-9]+p"; then
+          if strings bs_unlock.dylib | grep -Eq "v[67]\.[0-9.]+p"; then
             echo "FATAL: probe version tag leaked into full build" && exit 1
           fi
 

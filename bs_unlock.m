@@ -728,27 +728,59 @@ extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task,
 #define AGENT_NAME "BetaScreenTYMDESUJCX8TAgent"
 
 // ---- 全局偏移（vmaddr - __TEXT(0x100000000)）
-#define OFF_MH        0x53020   // _g_script_mushroom_head (NSDictionary*)
-#define OFF_STATE     0x53048   // _g_lua_state (lua_State*)，加载闸门
-#define OFF_RUN       0x53095   // _g_bb_script_run (u8: 1 = 脚本运行中)
-#define OFF_ONION_DICT 0x532c0  // onion 模块字典 (NSMutableDictionary*: name -> code)
+//
+// ★★★★★ v7.0.130（2026-12-25，1.3.0 适配线）：厂商 1.3.0 把 Agent 由 411328/413632 B
+//   换成 471392 B，下列偏移全变，且两处全局去符号（g_bb_script_run / g_agent_auth_state）。
+//   为「1.2.x 与 1.3.0 两条引擎线通吃」，这里由编译期宏改成运行期变量：
+//     · 静态初值 = 1.2.x（411328/413632）原值 ⇒ 老引擎行为逐字节等价；
+//     · 拿到 g_base 后调 bs_resolve_agent_offsets()：dlsym 符号优先 + 版本画像兜底。
+//   对照表（已实测核对 2026-12-25，导出表见 _tmp/v130_x/exptrie.py）：
+//     符号/落点                     1.2.x(411328/413632)   1.3.0(471392)
+//     g_script_mushroom_head        0x53020                0x60bf8
+//     g_script_state                0x53048                0x60c20
+//     g_bb_script_run               0x53095                0x60df5（未导出；= auth_valid_time-0x2b）
+//     g_onion_data_dict             0x532c0                0x60d78
+//     get_script_onion_data         0x4844                 0x480c
+//     g_bb_task_info(state int)     0x531a8                0x60c60（msg 槽 = +0x38）
+//     set_user_script_operate       0xd8a0                 0xf5a8
+//     set_script_onion_data         0x4914                 0x48dc
+//     bb_stop_script_impl           0xd524                 0xf018
+//     bb_load_script                0xc1bc                 0xd530
+//     bb_load_one_module            0xb948                 0xccac
+//     operate stop BL 点            0xe6bc                 0x10c48（_check_user_script_operate case1）
+//     set_agent_auth_valid_time     0xd94c                 0xf654
+//     g_agent_auth_state 写点       0xd8fc                 0xf604（auth setter + 0x24）
+//     g_agent_auth_state 全局       0x4fb4c                0x5d994（= g_user_script_operate + 4）
+//     bb_set_script_state           0x5770                 0x5848
+static uintptr_t OFF_MH        = 0x53020;  // _g_script_mushroom_head (NSDictionary*)
+static uintptr_t OFF_STATE     = 0x53048;  // _g_script_state (lua_State*)，加载闸门
+static uintptr_t OFF_RUN       = 0x53095;  // _g_bb_script_run (u8: 1 = 脚本运行中)
+static uintptr_t OFF_ONION_DICT = 0x532c0; // onion 模块字典 (NSMutableDictionary*: name -> code)
 // ★★★★★ v6.114：厂商自己的取值函数 _get_script_onion_data(key) —— 就是 waitCallModule
 //   内部调用的那一个（_lua_bb_wait_call_module+0x58 处 bl 0x4844），返回 dict[key]。
 //   偏移取自 Agent 符号表（8221 真机 2026-11-25 重打包版 c0ee263d 与 9-29 版
 //   63d9fb43 逐一核对，_g_onion_data_dict 与它都稳定在 0x532c0 / 0x4844）。
-#define OFF_GET_ONION  0x4844   // id _get_script_onion_data(id key)
-#define OFF_RS_1A8    0x531a8   // 脚本状态码 (int32)
+static uintptr_t OFF_GET_ONION = 0x4844;   // id _get_script_onion_data(id key)
+static uintptr_t OFF_RS_1A8    = 0x531a8;  // 脚本状态码 (int32)；msg 槽 = +0x38
 
-#define FN_SET_OPER   0xd8a0    // void _set_user_script_operate(int)
-#define FN_SET_ONION  0x4914    // void _set_script_onion_data(NSString *name, NSString *code)
+static uintptr_t FN_SET_OPER   = 0xd8a0;   // void _set_user_script_operate(int)
+static uintptr_t FN_SET_ONION  = 0x4914;   // void _set_script_onion_data(NSString *name, NSString *code)
 // ★ v6.96：中控 operate 消息总入口（IDA 带符号：_bb_agent_process_operate_script
 //   @vmaddr 0x10000e65c，size 0x90；agent.stock md5 2d8560886bbbb57e8c57cff93b86e5aa）
-#define OFF_OPERATE_STOP_BL     0xe6bc   // stop 分发点：BL _bb_stop_script_impl（cmd==0 分支）
-#define FN_BB_STOP_SCRIPT_IMPL  0xd524   // void _bb_stop_script_impl(void) —— 无参
-#define OFF_SCRIPT_RUN_FLAG     0x53095  // g_bb_script_run（= OFF_RUN，同一全局）
+//   ★ v7.0.130：1.3.0 的 operate 入口不再直接 BL stop_impl（只 set_user_script_operate），
+//     真正分发在 _check_user_script_operate 的 case 1（值 1=停止）→ BL stop_impl。
+//     故 1.3.0 的 hook 点挪到 @0x10c48（bs_resolve_agent_offsets 设定）。
+static uintptr_t OFF_OPERATE_STOP_BL = 0xe6bc;  // stop 分发点：BL _bb_stop_script_impl
+static uintptr_t FN_BB_STOP_SCRIPT_IMPL = 0xd524; // void _bb_stop_script_impl(void) —— 无参
 // ★ v6.91 C 方案：模块直接执行原语（re-agent ANALYSIS_load_script.md §7 速查）
-#define FN_BB_LOAD_SCRIPT      0xc1bc  // int bb_load_script(void) —— 0 参（调用点 0xd4e4 实测不设 x0）
-#define FN_BB_LOAD_ONE_MODULE  0xb948  // int bb_load_one_module(const char *name, const char *code)
+static uintptr_t FN_BB_LOAD_SCRIPT     = 0xc1bc; // int bb_load_script(void) —— 0 参（调用点 0xd4e4 实测不设 x0）
+static uintptr_t FN_BB_LOAD_ONE_MODULE = 0xb948; // int bb_load_one_module(const char *name, const char *code)
+// ★ v7.0.130：另外三处原先硬编码的落点（运行期解析，见 bs_resolve_agent_offsets）
+static uintptr_t FN_VT_SETTER   = 0xd94c;  // void _set_agent_auth_valid_time(int) 入口
+static uintptr_t OFF_ST_SETTER_WR = 0xd8fc; // g_agent_auth_state setter 内的 str w19,[x8,#..]
+static uintptr_t FN_ST_SET_STATE = 0x5770; // void _bb_set_script_state(int, NSString*) 入口
+static volatile long g_self_stop_ts = 0;   // ★ v7.0.130：我们自己发 OPER_STOP 的时刻（hook 误判防护）
+static void bs_oper_stop_self(uintptr_t base);
 
 // 0 = 启动  1 = 停止  4 = 重启
 #define OPER_START     0    // ★ v6.7：启动（等价于「点运行」）
@@ -1141,7 +1173,15 @@ static unsigned g_prj_ver_lo = 0;
 //   同步证据优先于一切日志取证（bs_ar_stop_kind 顶部短路返回 2）。
 //   兼容性校验：安装前核对 0xe6bc 现值必须等于 BL bb_stop_script_impl 的编码，
 //   厂商换版（偏移漂移）时自动放弃 hook，回退老日志取证，绝不盲写。
-#ifdef BS_PROBE_LOCKED
+// ★ v7.0.130（2026-12-25）：1.3.0 独立适配线（CI 用 -DBS_V130=1 编译，分支 v130）。
+//   与 1.2.x（main 分支，v6.124）同源但版本串独立 ⇒ 中控/云端/日志一眼区分新旧两条线。
+#if defined(BS_V130) && BS_V130
+  #ifdef BS_PROBE_LOCKED
+    #define BS_DYLIB_VER     "v7.0.130p"
+  #else
+    #define BS_DYLIB_VER     "v7.0.130"
+  #endif
+#elif defined(BS_PROBE_LOCKED)
   #define BS_DYLIB_VER     "v6.124p"
 #else
   #define BS_DYLIB_VER     "v6.124"
@@ -4159,6 +4199,86 @@ static uintptr_t bs_find_base(void) {
     return 0;
 }
 
+// ---------------------------------------------------------------- ★ v7.0.130 引擎偏移解析
+// 1.2.x（Agent 411328/413632）与 1.3.0（Agent 471392）双线通吃：
+//   · dlsym(RTLD_DEFAULT, name) 符号优先 —— 两版同名的全局/函数都按真符号拿；
+//   · 版本画像（g_script_state 的符号偏移）兜底 —— 去符号的 g_bb_script_run、
+//     无符号的 BL 落点（operate stop / auth setter 写点）按画像取常量。
+// 必须在 g_base 就绪后、任何 OFF_*/FN_* 使用前调用。dlsym 失败一律保留 1.2.x 缺省值。
+static int g_agent_v130 = 0;          // 1 = 1.3.0 引擎（Agent 471392 B）
+
+/// 取「符号的 base 相对偏移」；不在本镜像内/取不到返回 0。
+static uintptr_t bs_agent_sym_off(const char *name) {
+    void *p = dlsym(RTLD_DEFAULT, name);
+    if (!p) return 0;
+    uintptr_t a = (uintptr_t)p & 0x0000FFFFFFFFFFFFULL;   // 去 arm64e PAC / TBI 高位
+    if (g_base && a > g_base && (a - g_base) < 0x2000000ULL)
+        return a - g_base;
+    return 0;
+}
+
+static void bs_resolve_agent_offsets(uintptr_t base) {
+    g_base = base;
+    uintptr_t o;
+
+    // ① 版本画像：g_script_state 的符号点（1.2.x 0x53048 / 1.3.0 0x60c20）
+    o = bs_agent_sym_off("g_script_state");
+    if (o == 0x60c20)      g_agent_v130 = 1;
+    else if (o == 0x53048) g_agent_v130 = 0;
+    else                   g_agent_v130 = 0;   // 认不出 → 按 1.2.x 缺省（保守）
+    if (o) OFF_STATE = o;
+
+    // ② 两版同名导出的全局/函数：符号优先
+    if ((o = bs_agent_sym_off("g_script_mushroom_head")))  OFF_MH = o;
+    if ((o = bs_agent_sym_off("g_onion_data_dict")))       OFF_ONION_DICT = o;
+    if ((o = bs_agent_sym_off("get_script_onion_data")))   OFF_GET_ONION = o;
+    if ((o = bs_agent_sym_off("g_bb_task_info")))          OFF_RS_1A8 = o;
+    if ((o = bs_agent_sym_off("set_user_script_operate"))) FN_SET_OPER = o;
+    if ((o = bs_agent_sym_off("set_script_onion_data")))   FN_SET_ONION = o;
+    if ((o = bs_agent_sym_off("bb_stop_script_impl")))     FN_BB_STOP_SCRIPT_IMPL = o;
+    if ((o = bs_agent_sym_off("bb_load_script")))          FN_BB_LOAD_SCRIPT = o;
+    if ((o = bs_agent_sym_off("bb_load_one_module")))      FN_BB_LOAD_ONE_MODULE = o;
+    if ((o = bs_agent_sym_off("set_agent_auth_valid_time"))) FN_VT_SETTER = o;
+    if ((o = bs_agent_sym_off("bb_set_script_state")))     FN_ST_SET_STATE = o;
+
+    // ③ g_bb_script_run：1.3.0 去掉导出名 → 用导出的 g_agent_auth_valid_time 当锚
+    //    （两版同构：valid_time - script_run 恒 = 0x2b），再不行按画像常量。
+    if ((o = bs_agent_sym_off("g_bb_script_run"))) {
+        OFF_RUN = o;
+    } else {
+        uintptr_t vt = bs_agent_sym_off("g_agent_auth_valid_time");
+        if (vt > 0x2b)        OFF_RUN = vt - 0x2b;
+        else if (g_agent_v130) OFF_RUN = 0x60df5;
+    }
+
+    // ④ auth_state setter 的写入点：setter 入口 + 0x24（两版同构：
+    //    1.2.x 0xd8d8+0x24=0xd8fc / 1.3.0 0xf5e0+0x24=0xf604）
+    if ((o = bs_agent_sym_off("set_agent_auth_state")))          OFF_ST_SETTER_WR = o + 0x24;
+    else if ((o = bs_agent_sym_off("set_bb_LRRZ5S3PM1")))        OFF_ST_SETTER_WR = o + 0x24;
+
+    // ⑤ 无符号可查的两处 BL/分支落点：按画像
+    if (g_agent_v130) {
+        OFF_OPERATE_STOP_BL = 0x10c48;  // _check_user_script_operate case1 → BL bb_stop_script_impl
+        if (!bs_agent_sym_off("set_agent_auth_state"))
+            OFF_ST_SETTER_WR = 0xf604;
+        if (!bs_agent_sym_off("bb_set_script_state"))
+            FN_ST_SET_STATE = 0x5848;
+        if (!bs_agent_sym_off("set_agent_auth_valid_time"))
+            FN_VT_SETTER = 0xf654;
+    } else {
+        OFF_OPERATE_STOP_BL = 0xe6bc;
+    }
+
+    bs_log("[eng] agent profile=%s base=%p off mh=%#lx state=%#lx run=%#lx dict=%#lx "
+           "rs=%#lx onionfn=%#lx setoper=%#lx stopbl=%#lx stopimpl=%#lx load=%#lx",
+           g_agent_v130 ? "1.3.0(471392)" : "1.2.x(411328/413632)",
+           (void *)base, (unsigned long)OFF_MH, (unsigned long)OFF_STATE,
+           (unsigned long)OFF_RUN, (unsigned long)OFF_ONION_DICT,
+           (unsigned long)OFF_RS_1A8, (unsigned long)OFF_GET_ONION,
+           (unsigned long)FN_SET_OPER, (unsigned long)OFF_OPERATE_STOP_BL,
+           (unsigned long)FN_BB_STOP_SCRIPT_IMPL, (unsigned long)FN_BB_LOAD_SCRIPT);
+}
+
 // ---------------------------------------------------------------- 模块注入
 static int bs_inject_modules(uintptr_t base);
 static void bs_install_state_hook(uintptr_t base);
@@ -5673,7 +5793,7 @@ static void bs_killswitch(uintptr_t base, const char *why) {
         g_kill_sent = 1;                 // ★ v6.28：标记「这次停是我们自己干的」
         g_kill_ts   = (long)time(NULL);
         g_kill_resumable = wipe ? 0 : 1; // ★ v6.39：网络失联 = 可恢复，允许 [ar] 接上
-        ((void (*)(int))(base + FN_SET_OPER))(OPER_STOP);
+        bs_oper_stop_self(base);  // ★ v7.0.130：带自停时间戳的 OPER_STOP
         bs_log("[kill] OPER_STOP issued (resumable=%d)", g_kill_resumable);
     }
 
@@ -10579,8 +10699,8 @@ static void *bs_watchdog(void *arg) {
         //   用于拿到 030108 load snail module failed 的具体 Lua 错误（App UI 同源）。
         {
             static void *last_msg = (void *)-1;
-            void *msgp = *(void **)((uintptr_t)base + 0x531e0);
-            int32_t sst = *(volatile int32_t *)((uintptr_t)base + 0x531a8);
+            void *msgp = *(void **)((uintptr_t)base + OFF_RS_1A8 + 0x38);
+            int32_t sst = *(volatile int32_t *)((uintptr_t)base + OFF_RS_1A8);
             if (msgp != last_msg) {
                 last_msg = msgp;
                 if (msgp) {
@@ -10767,7 +10887,7 @@ static void *bs_watchdog(void *arg) {
         bs_evt("[wd] stale state=%p run=%u rs=%d -> request STOP",
                (void *)st, (unsigned)run, rs);
 
-        ((void (*)(int))(base + FN_SET_OPER))(OPER_STOP);
+        bs_oper_stop_self(base);  // ★ v7.0.130：带自停时间戳的 OPER_STOP
 
         sleep(4);
         uint64_t after = *stp;
@@ -12804,10 +12924,19 @@ static int bs_patch_text_word(uintptr_t va, uint32_t word) {
 /// g_agent_auth_valid_time 只剩 cardwatch 一个写者，显示恒定。
 /// 仅 unlock 模式调用（probe 真卡机绝不动厂商代码）。
 static void bs_neutralize_vt_setter(uintptr_t base) {
-    uintptr_t va = base + 0xd94c;                 // __TEXT vmaddr 0x100000000 起
+    uintptr_t va = base + FN_VT_SETTER;           // 1.2.x 0xd94c / 1.3.0 0xf654（运行期解析）
     static const uint32_t ARM64_RET = 0xd65f03c0u;
+    // ★ v7.0.130：解析出的落点先验指令（入口必为 `stp x20,x19,[sp,#-0x20]!`）——
+    //   两条引擎线通吃后地址是运行期算的，宁可不打也绝不盲改别的函数入口。
+    uint32_t cur = *(volatile uint32_t *)va;
+    if (cur != 0xa9be4ff4u) {
+        bs_log("[card] vt setter abort: insn@+%#lx = %#x (expect stp x20,x19) -> not patched",
+               (unsigned long)FN_VT_SETTER, cur);
+        return;
+    }
     if (bs_patch_text_word(va, ARM64_RET) == 0)
-        bs_log("[card] vt setter neutralized (ret @ +0xd94c) -> display ours");
+        bs_log("[card] vt setter neutralized (ret @ +%#lx) -> display ours",
+               (unsigned long)FN_VT_SETTER);
 }
 
 /// ★★★★ v6.42e：中和厂商对 g_agent_auth_state 的写入点
@@ -12828,10 +12957,18 @@ static void bs_neutralize_vt_setter(uintptr_t base) {
 /// bs_patch_text_word 每次都 memcpy 当前页内容，两次 patch 会累积生效。
 /// 仅 unlock 模式调用（probe 真卡机绝不动厂商代码）。
 static void bs_neutralize_st_setter(uintptr_t base) {
-    uintptr_t va = base + 0xd8fc;                 // str w19, [x8, #0xb4c]
+    uintptr_t va = base + OFF_ST_SETTER_WR;       // 1.2.x 0xd8fc / 1.3.0 0xf604：str w19,[x8,#state]
     static const uint32_t ARM64_NOP = 0xd503201fu;
+    // ★ v7.0.130：先验指令 —— 必须是 `str w19,[x8,#imm]`（0xd8fc=w*,0xb4c / 0xf604=w*,0x994）
+    uint32_t cur = *(volatile uint32_t *)va;
+    if ((cur & 0xffc00000u) != 0xb9000000u || (cur & 0x1fu) != 19u) {
+        bs_log("[card] st setter abort: insn@+%#lx = %#x (expect str w19,[x8,#..]) -> not patched",
+               (unsigned long)OFF_ST_SETTER_WR, cur);
+        return;
+    }
     if (bs_patch_text_word(va, ARM64_NOP) == 0)
-        bs_log("[card] st setter write nop (0xd8fc) -> display ours");
+        bs_log("[card] st setter write nop (+%#lx) -> display ours",
+               (unsigned long)OFF_ST_SETTER_WR);
 }
 
 /// ★★★ v6.85：bb_set_script_state inline hook —— 抓 Lua 层错误串
@@ -12913,15 +13050,22 @@ static void bs_install_state_hook(uintptr_t base) {
     static int installed = 0;
     if (installed) return;
     installed = 1;
-    g_state_slot = (volatile int32_t *)(base + 0x531a8);
-    g_state_msg_slot = (void **)(base + 0x531e0);
+    g_state_slot = (volatile int32_t *)(base + OFF_RS_1A8);
+    g_state_msg_slot = (void **)(base + OFF_RS_1A8 + 0x38);
 
-    uintptr_t target = base + 0x5770;
+    uintptr_t target = base + FN_ST_SET_STATE;   // 1.2.x 0x5770 / 1.3.0 0x5848
     uint32_t cur0 = *(volatile uint32_t *)target;
-    bs_log("[hook] target=%p first_insn=0x%08x", (void *)target, cur0);
+    bs_log("[hook] target=%p first_insn=0x%08x (off +%#lx)", (void *)target, cur0,
+           (unsigned long)FN_ST_SET_STATE);
     // 防护：目标处必须是一条合法指令（非 0 非全 1），否则说明基址/偏移不对
+    // ★ v7.0.130：再收紧到函数入口编码 `stp x22,x21,[sp,#-0x30]!`（两版同码 0xa9bd57f6）
     if (cur0 == 0 || cur0 == 0xffffffffu) {
         bs_log("[hook] abort: bad insn at target (base=%p)", (void *)base);
+        return;
+    }
+    if (cur0 != 0xa9bd57f6u) {
+        bs_log("[hook] abort: target insn 0x%08x != stp x22,x21 (bb_set_script_state?) "
+               "off=%#lx -> hook not installed", cur0, (unsigned long)FN_ST_SET_STATE);
         return;
     }
 
@@ -12964,8 +13108,24 @@ static uintptr_t     g_bb_stop_impl_jmp = 0;  // bb_stop_script_impl 绝对地�
 
 /// thunk 主体：同步证据 + 立即落闸，然后原样回调厂商 stop impl。
 /// 在厂商 socket 线程上执行：只在真正收到中控 operate stop 时进这里（低频）。
+/// ★ v7.0.130：自停 OPER_STOP（killswitch / 封禁 / 看门狗僵死恢复）统一走这里，先记时刻。
+/// 1.3.0 起 _set_user_script_operate 只是置位，真正分发在 _check_user_script_operate
+/// → BL bb_stop_script_impl（= 我们的 hook 点），所以自停也会进 thunk；thunk 见 3s 内
+/// 自己发的就只回调 impl、不落 .bs_userstop（否则自停也会被「人停闸门」卡住自动恢复）。
+static void bs_oper_stop_self(uintptr_t base) {
+    g_self_stop_ts = (long)time(NULL);
+    ((void (*)(int))(base + FN_SET_OPER))(OPER_STOP);
+}
+
 static void bs_center_stop_thunk(void) {
     long now = (long)time(NULL);
+    if (g_self_stop_ts && (now - g_self_stop_ts) <= 3) {
+        bs_log("[ush] self OPER_STOP passthrough (t=%ld self_ts=%ld) -> no userstop mark",
+               now, g_self_stop_ts);
+        if (g_bb_stop_impl_jmp)
+            ((void (*)(void))g_bb_stop_impl_jmp)();
+        return;
+    }
     g_center_stop_ts = now;
     bs_log("[ush] center stop operate captured (sync, t=%ld) -> latch now", now);
     // 立即落盘闸门：不等 watchdog 2s 拍的 run 1->0 判定，也覆盖「脚本本来没在跑」
@@ -13182,6 +13342,13 @@ static void bs_sync_vendor_expire(void) {
 static void bs_sync_vendor_auth_state(int ok) {
     if (!g_vend_st) {
         int *p = (int *)dlsym(RTLD_DEFAULT, "g_agent_auth_state");
+        // ★ v7.0.130：1.3.0 把 g_agent_auth_state 去符号（改名 _g_bb_LRRZ5S3PM1 @0x5d994，
+        //   就在 g_user_script_operate 后 4 字节）。按「新名 → 邻位 +4」两级兜底。
+        if (!p) p = (int *)dlsym(RTLD_DEFAULT, "g_bb_LRRZ5S3PM1");
+        if (!p) {
+            int *uo = (int *)dlsym(RTLD_DEFAULT, "g_user_script_operate");
+            if (uo) p = uo + 1;
+        }
         if (!p) {
             static int once = 0;
             if (!once) {
@@ -14209,7 +14376,7 @@ static void *bs_cardwatch(void *arg) {
                            " != on-disk pkg -> refuse RUN only, do NOT wipe modules (v6.77)", BS_PRJ);
                     bs_evt("[prj guard] mismatch -> run refused, gates kept intact (v6.77)");
                     if (base)
-                        ((void (*)(int))(base + FN_SET_OPER))(OPER_STOP);
+                        bs_oper_stop_self(base);  // ★ v7.0.130：带自停时间戳的 OPER_STOP
                 }
                 g_prj_mismatch = 1;     // ★ 只标记，不置 blocked（不清字典/不删模块）
             } else {
@@ -14229,7 +14396,7 @@ static void *bs_cardwatch(void *arg) {
                 bs_log("[card] BLOCKED (verdict=invalid expire=%ld lastok=%ld) -> OPER_STOP + gates + wipe",
                        g_card_expire, g_card_lastok);
                 if (base)
-                    ((void (*)(int))(base + FN_SET_OPER))(OPER_STOP);
+                    bs_oper_stop_self(base);  // ★ v7.0.130：带自停时间戳的 OPER_STOP
             } else {
                 bs_log("[card] re-authorized (expire=%ld) -> gates open", g_card_expire);
             }
@@ -14320,6 +14487,9 @@ static void *bs_bootstrap(void *arg) {
             bs_log("agent image not found (count=%u)", _dyld_image_count());
             return NULL;
         }
+        // ★ v7.0.130：先解析引擎偏移（dlsym 符号优先 + 版本画像）—— 之后所有 OFF_*/FN_*
+        //   才是本进程真实落点。1.2.x 拿回原值，1.3.0 自动切到新落点。
+        bs_resolve_agent_offsets(g_base);
 
         // 0) ★ v6.3：提前读 conf —— 密钥注入需要 host/port/token
         //    ★ v6.4：conf 里的 mode=probe 也在这里生效
