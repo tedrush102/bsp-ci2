@@ -212,7 +212,7 @@ jobs:
           #   attack —— 而 waitCallModule 的唯一实现就是 get_script_onion_data(name)
           #   取字典、取不到 push(false) 死等，没有网络回退。所以字典必然非空，
           #   dump 静默只能是 base/dict/n 三段之一。没有这三行证据就只能靠猜。
-          grep -q "#define OFF_GET_ONION" bs_unlock.m \
+          grep -qE "(#define|static uintptr_t) OFF_GET_ONION" bs_unlock.m \
             || (echo "FATAL: OFF_GET_ONION 缺失（无法直接调厂商取值函数验证）" && exit 1)
           grep -q "dump] probe base=" bs_unlock.m \
             || (echo "FATAL: dump 诊断行被删（真卡上又只能猜 base/dict 是否有效）" && exit 1)
