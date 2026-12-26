@@ -98,7 +98,10 @@ need = ['bs_hb_ping', 'bs_killswitch', 'bs_http_get_ex', 'g_hb_ok', 'g_hb_miss',
         'payload cloud key OK', 'payload key injected',
         # ★ v6.39 断网恢复自启四件套
         'HB_FAST_SECS', 'HB_FAST_RETRY', 'AR_KILL_COOL_NET', 'g_kill_resumable',
-        'heartbeat lost (max misses)', 'kill-cool-net', 'hb_fast',
+        # ★ v7.0.132 清理：v6.124 起网络类心跳失败**不再** killswitch
+        #   （only auth deny kills），'heartbeat lost (max misses)' 已随之移除；
+        #   现行文案是 "offline %d/%d -> NO kill (v6.124 vendor-like)"。
+        'offline %d/%d -> NO kill (v6.124 vendor-like)', 'kill-cool-net', 'hb_fast',
         # ★★★ v6.40 断网恢复不自启的真元凶：disarm 不认自己人
         'AR_KILL_SELF_WIN',                                # 自我认领窗口（900s）
         'stop evidence = OUR killswitch',                  # stall scan 认领

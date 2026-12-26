@@ -1177,9 +1177,9 @@ static unsigned g_prj_ver_lo = 0;
 //   与 1.2.x（main 分支，v6.124）同源但版本串独立 ⇒ 中控/云端/日志一眼区分新旧两条线。
 #if defined(BS_V130) && BS_V130
   #ifdef BS_PROBE_LOCKED
-    #define BS_DYLIB_VER     "v7.0.131p"
+    #define BS_DYLIB_VER     "v7.0.132p"
   #else
-    #define BS_DYLIB_VER     "v7.0.131"
+    #define BS_DYLIB_VER     "v7.0.132"
   #endif
 #elif defined(BS_PROBE_LOCKED)
   #define BS_DYLIB_VER     "v6.124p"
@@ -4206,6 +4206,13 @@ static uintptr_t bs_find_base(void) {
 //     无符号的 BL 落点（operate stop / auth setter 写点）按画像取常量。
 // 必须在 g_base 就绪后、任何 OFF_*/FN_* 使用前调用。dlsym 失败一律保留 1.2.x 缺省值。
 static int g_agent_v130 = 0;          // 1 = 1.3.0 引擎（Agent 471392 B）
+// ★ v7.0.132（2026-12-26）：1.3.0 引擎的 Lua C 函数偏移（dlsym 解析，不硬编码）
+static uintptr_t OFF_LUA_PUSHINTEGER = 0;   // _lua_pushinteger（线程数探针的返回点）
+static uintptr_t OFF_LUA_PUSHNIL     = 0;   // _lua_pushnil（镜像表探针的失败分支）
+static uintptr_t OFF_LUA_PUSHSTR     = 0;   // _lua_pushstring（镜像路径字符串，1.3.0 @0x1edf0）
+static uintptr_t OFF_LUA_PUSHLSTR    = 0;   // _lua_pushlstring（1.3.0 @0x1ed78）
+static uintptr_t OFF_LUA_CREATETABLE = 0;   // _lua_createtable（镜像表）
+static uintptr_t OFF_LUA_RAWSETI     = 0;   // _lua_rawseti（表项写入）
 
 /// 取「符号的 base 相对偏移」；不在本镜像内/取不到返回 0。
 static uintptr_t bs_agent_sym_off(const char *name) {
@@ -4269,6 +4276,16 @@ static void bs_resolve_agent_offsets(uintptr_t base) {
         OFF_OPERATE_STOP_BL = 0xe6bc;
     }
 
+    // ⑥ ★ v7.0.132：1.3.0 反注入探针监控——两个探针的出口都在 lua_pushinteger / lua_createtable 等
+    //    C API（用 dlsym 取偏移）。★ 注册名对照（1.3.0 实测，防止改版后错位）：
+    //      _bb_T0D4HET2WS @+0x5b80 = Lua 名 bb_X2VNNTUT8F（镜像表探针）
+    //      _bb_C4XIOZPYER @+0xb6b0 = Lua 名 bb_2424WLVRKJ（线程数探针）
+    if ((o = bs_agent_sym_off("_lua_pushinteger")))  OFF_LUA_PUSHINTEGER = o;
+    if ((o = bs_agent_sym_off("_lua_pushnil")))      OFF_LUA_PUSHNIL = o;
+    if ((o = bs_agent_sym_off("_lua_pushstring")))   OFF_LUA_PUSHSTR = o;
+    if ((o = bs_agent_sym_off("_lua_pushlstring")))  OFF_LUA_PUSHLSTR = o;
+    if ((o = bs_agent_sym_off("_lua_createtable")))  OFF_LUA_CREATETABLE = o;
+    if ((o = bs_agent_sym_off("_lua_rawseti")))      OFF_LUA_RAWSETI = o;
     bs_log("[eng] agent profile=%s base=%p off mh=%#lx state=%#lx run=%#lx dict=%#lx "
            "rs=%#lx onionfn=%#lx setoper=%#lx stopbl=%#lx stopimpl=%#lx load=%#lx",
            g_agent_v130 ? "1.3.0(471392)" : "1.2.x(411328/413632)",
@@ -13185,6 +13202,208 @@ static void bs_install_center_stop_hook(uintptr_t base) {
     }
 }
 
+// ---------------------------------------------------------------- ★★★ v7.0.132：1.3.0 反注入/反调试探针监控
+//
+// 背景（2026-12-26 反汇编，样本 _res/v130/Agent.STOCK.471392 md5 615bafcc…）：
+//   1.3.0 的 _bb_load_script 通过 lua_pushcclosure(+setglobal) 注册了两个 Lua C 函数：
+//     · Lua 名 bb_X2VNNTUT8F = _bb_T0D4HET2WS @agent+0x5b80：task_info(TASK_DYLD_INFO)
+//       → dyld_all_image_infos → lua_createtable + lua_pushstring(imageFilePath)+lua_rawseti
+//       → 返回「本进程已加载全部镜像路径」的 Lua 表
+//     · Lua 名 bb_2424WLVRKJ = _bb_C4XIOZPYER @agent+0xb6b0：task_threads(mach_task_self())
+//       → vm_deallocate 释放 → lua_pushinteger(count) → 返回当前进程线程数
+//   厂商脚本目前没调用它们（020003 解段 0 命中）；这里在 C 层三个出口挂钩，
+//   只要脚本真的调用，日志就会记下 Lua 给的字名、参数（线程数/镜像数/前几个镜像路径）。
+//   仅在 unlock 模式、仅 1.3.0 Agent 安装；任何一步不符（指令不匹配）就放弃，零副作用。
+//
+// 三个 hook 点（全是函数入口 16B 绝对跳转桩，走现有 bs_patch_text_quad/vm_protect COW 通道）：
+//   ① _lua_pushinteger 入口：线程数探针的唯一返回点（它的镜像输出不走这里，
+//      是 lua_createtable/pushstring/rawseti）→ 记「线程数探针」一行
+//   ② _lua_createtable 入口：镜像表探针建表点 → 记「镜像表探针」一行
+//   ③ _lua_pushnil 入口：镜像表探针失败分支（task_info 失败/空），也记一行（出错也算调用）
+//   ④ 额外：_lua_pushstring 入口采样前 3 个被 push 的镜像路径（带长度保护）。
+//
+// 注意：这四个 lua_* 函数很热（整个 Lua VM 都在调 pushinteger/createtable/pushstring），
+// 不能在 hook 里无条件打日志 —— 用「调用现场 PC 落在探针函数地址范围内」过滤：
+//   lr-0x4 落在 base+[0xb6b0,0xb740) = 线程数探针，或 base+[0x5b80,0x5c80) = 镜像表探针
+//   才认为是探针调用，否则原样透传（零输出、零副作用）。
+//   这两个区间取自 1.3.0 Agent 的符号边界（_bb_C4XIOZPYER/_bb_T0D4HET2WS 的下一个符号）。
+//
+// 其余钩子都是「入口跳转桩 → C 函数 → 原函数原样执行并返回」：
+//   · lua_pushinteger(L, n)：原样转发，探针时才 log + 计数
+//   · lua_createtable(L, narr, nrec)：原样转发
+//   · lua_pushnil(L)：原样转发
+//   · lua_pushstring(L, s)：原样转发（带串长上限采样）
+//
+// 风险控制：
+//   · 只有 g_agent_v130 && !BS_PROBE_LOCKED_ 时才装（1.2.1 没这两支探针函数）
+//   · 安装前校验目标入口首 4 字节 == 1.3.0 实测值（pushinteger 0xf9400808 等），
+//     不符就跳过该点并 log；全部跳过 = 零影响
+//   · 钩子只做 rs 日志 + 计数，绝不改返回值 → 探针行为与没装钩子完全一致（厂商也看不出）
+//   · 首次命中 / 每 60s 最多打一条 [probe] 日志，避免热路径刷屏（且 1.3.0 时这些
+//     函数只在探针被调时才命中过滤条件）
+//   · 每条日志同时写 [probe] evt 文件（DATA_DIR/probe_evt.txt），方便中控侧捞
+
+static volatile long g_probe_lua_cnt = 0;        // 线程数探针命中次数
+static volatile long g_probe_img_cnt = 0;        // 镜像表探针命中次数
+static volatile long g_probe_img_nil = 0;        // 镜像表探针失败分支次数
+static volatile long g_probe_lua_log = 0;        // 上次日志时刻
+static volatile long g_probe_img_log = 0;
+static volatile long g_probe_str_seen = 0;       // pushstring 采样计数
+static volatile long g_probe_pi_log  = 0;        // pushinteger 明细日志上次时刻
+static long now_sec(void) { return (long)time(NULL); }
+
+static void bs_probe_evt_write(const char *line) {
+    int fd = open(DATA_DIR "/probe_evt.txt", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        (void)!write(fd, line, strlen(line));
+        close(fd);
+    }
+}
+
+// —— 判断调用者 PC（lr）是否落在两个探针函数里（lr-4 = BL 之后的返回地址）——
+// 返回 1 = 线程数探针 (_bb_C4XIOZPYER)，2 = 镜像表探针 (_bb_T0D4HET2WS)，0 = 其它调用者
+static int bs_probe_site(const void *lr) {
+    if (!g_agent_v130 || !g_base || !lr) return 0;
+    uintptr_t a = (uintptr_t)lr & 0x0000FFFFFFFFFFFFULL;
+    if (a <= g_base) return 0;
+    uintptr_t o = a - g_base;
+    if (o > 4) o -= 4;
+    if (o >= 0xb6b0 && o < 0xb741) return 1;
+    if (o >= 0x5b80 && o < 0x5c80) return 2;
+    return 0;
+}
+
+// —— 记录「镜像表探针被调」一行：lr 落在探针里，或（createtable 等）调用深度上 ——
+static void bs_probe_note(int which) {
+    long now = (long)time(NULL);
+    if (which == 1) {
+        g_probe_lua_cnt++;
+        if (now - g_probe_lua_log >= 60) {
+            g_probe_lua_log = now;
+            char l1[96];
+            int n = snprintf(l1, sizeof(l1), "[probe] thread-count probe CALLED (bb_2424WLVRKJ) n=%ld\n",
+                             g_probe_lua_cnt);
+            bs_log("%s", l1);
+            bs_probe_evt_write(l1);
+        }
+    } else if (which == 2) {
+        g_probe_img_cnt++;
+        if (now - g_probe_img_log >= 60) {
+            g_probe_img_log = now;
+            char l2[96];
+            int n = snprintf(l2, sizeof(l2), "[probe] image-list probe CALLED (bb_X2VNNTUT8F) n=%ld\n",
+                             g_probe_img_cnt);
+            bs_log("%s", l2);
+            bs_probe_evt_write(l2);
+        }
+    }
+}
+
+// 原函数指针（安装时填，钩子内转发）
+static int  (*g_lua_pushinteger_orig)(void *L, long long n) = 0;
+static void (*g_lua_createtable_orig)(void *L, int narr, int nrec) = 0;
+static void (*g_lua_pushnil_orig)(void *L) = 0;
+static void (*g_lua_pushstring_orig)(void *L, const char *s) = 0;
+
+// 钩子函数（入口 16B 桩会 `br x16` 到这里；必须用 `__attribute__((no_stack_protector))`，
+// 且 x16 已被桩入口的 `ldr x16,#8; br x16` 用在目标地址上，C 函数自己不依赖 x16）
+static int bs_lua_pushinteger_hook(void *L, long long n) {
+    void *lr = __builtin_return_address(0);
+    int w = bs_probe_site(lr);
+    if (w) {
+        bs_probe_note(w);
+        if (now_sec() - g_probe_pi_log >= 60) {      // 每次命中都 bs_log 会热路径刷屏：同样 60s 节流
+            g_probe_pi_log = now_sec();
+            bs_log("[probe] lua_pushinteger n=%lld caller=%p", n, lr);
+        }
+    }
+    if (g_lua_pushinteger_orig) return g_lua_pushinteger_orig(L, n);
+    return 0;
+}
+static void bs_lua_createtable_hook(void *L, int narr, int nrec) {
+    void *lr = __builtin_return_address(0);
+    if (bs_probe_site(lr)) bs_probe_note(2);
+    if (g_lua_createtable_orig) g_lua_createtable_orig(L, narr, nrec);
+}
+static void bs_lua_pushnil_hook(void *L) {
+    void *lr = __builtin_return_address(0);
+    if (bs_probe_site(lr)) { g_probe_img_nil++; bs_probe_note(2); }
+    if (g_lua_pushnil_orig) g_lua_pushnil_orig(L);
+}
+static void bs_lua_pushstring_hook(void *L, const char *s) {
+    void *lr = __builtin_return_address(0);
+    if (bs_probe_site(lr) && g_probe_str_seen < 3 && s) {
+        g_probe_str_seen++;
+        bs_log("[probe] image[%ld] %s", g_probe_str_seen, s);
+    }
+    if (g_lua_pushstring_orig) g_lua_pushstring_orig(L, s);
+}
+
+// 在 target 处装 16B 绝对跳转桩（照抄 bs_install_state_hook 的桩格式）
+static int bs_install_abs_stub(uintptr_t target, uintptr_t fn) {
+    uint32_t cur = *(volatile uint32_t *)target;
+    if (cur == 0 || cur == 0xffffffffu) return -1;
+    uint32_t stub[4];
+    stub[0] = 0x58000050u;  // ldr x16, #8
+    stub[1] = 0xd61f0200u;  // br  x16
+    stub[2] = (uint32_t)(fn & 0xffffffffu);
+    stub[3] = (uint32_t)(fn >> 32);
+    return bs_patch_text_quad(target, stub);
+}
+
+static void bs_install_probe_hooks(uintptr_t base) {
+    static int installed = 0;
+    if (installed) return;
+    installed = 1;
+    if (!g_agent_v130) return;
+    if (BS_PROBE_LOCKED_) {
+        bs_log("[probe] probe-locked variant -> probe hooks skipped (no vendor code touched)");
+        return;
+    }
+    // 校验入口字节（1.3.0 实测：pushinteger/pushnil 都是 ldr x8,[x0,#0x10] = 0xf9400808；
+    //  createtable = 0xa9bd57f6；pushstring = 0xa9be4ff4）——不符只跳过该点
+    uintptr_t p = base + OFF_LUA_PUSHINTEGER;
+    if (OFF_LUA_PUSHINTEGER && (*(volatile uint32_t *)p) == 0xf9400808u) {
+        g_lua_pushinteger_orig = (int (*)(void *, long long))p;
+        if (bs_install_abs_stub(p, (uintptr_t)&bs_lua_pushinteger_hook) == 0)
+            bs_log("[probe] hook lua_pushinteger @+%#lx OK", (unsigned long)OFF_LUA_PUSHINTEGER);
+        else bs_log("[probe] hook lua_pushinteger @+%#lx FAIL", (unsigned long)OFF_LUA_PUSHINTEGER);
+    } else {
+        bs_log("[probe] skip lua_pushinteger off=%#lx first=0x%08x",
+               (unsigned long)OFF_LUA_PUSHINTEGER, *(volatile uint32_t *)p);
+    }
+    p = base + OFF_LUA_CREATETABLE;
+    if (OFF_LUA_CREATETABLE && (*(volatile uint32_t *)p) == 0xa9bd57f6u) {
+        g_lua_createtable_orig = (void (*)(void *, int, int))p;
+        if (bs_install_abs_stub(p, (uintptr_t)&bs_lua_createtable_hook) == 0)
+            bs_log("[probe] hook lua_createtable @+%#lx OK", (unsigned long)OFF_LUA_CREATETABLE);
+        else bs_log("[probe] hook lua_createtable @+%#lx FAIL", (unsigned long)OFF_LUA_CREATETABLE);
+    } else {
+        bs_log("[probe] skip lua_createtable off=%#lx first=0x%08x",
+               (unsigned long)OFF_LUA_CREATETABLE, *(volatile uint32_t *)p);
+    }
+    p = base + OFF_LUA_PUSHNIL;
+    if (OFF_LUA_PUSHNIL && (*(volatile uint32_t *)p) == 0xf9400808u) {
+        g_lua_pushnil_orig = (void (*)(void *))p;
+        if (bs_install_abs_stub(p, (uintptr_t)&bs_lua_pushnil_hook) == 0)
+            bs_log("[probe] hook lua_pushnil @+%#lx OK", (unsigned long)OFF_LUA_PUSHNIL);
+        else bs_log("[probe] hook lua_pushnil @+%#lx FAIL", (unsigned long)OFF_LUA_PUSHNIL);
+    } else {
+        bs_log("[probe] skip lua_pushnil off=%#lx first=0x%08x",
+               (unsigned long)OFF_LUA_PUSHNIL, *(volatile uint32_t *)p);
+    }
+    p = base + OFF_LUA_PUSHSTR;
+    if (OFF_LUA_PUSHSTR && (*(volatile uint32_t *)p) == 0xa9be4ff4u) {
+        g_lua_pushstring_orig = (void (*)(void *, const char *))p;
+        if (bs_install_abs_stub(p, (uintptr_t)&bs_lua_pushstring_hook) == 0)
+            bs_log("[probe] hook lua_pushstring @+%#lx OK", (unsigned long)OFF_LUA_PUSHSTR);
+        else bs_log("[probe] hook lua_pushstring @+%#lx FAIL", (unsigned long)OFF_LUA_PUSHSTR);
+    } else {
+        bs_log("[probe] skip lua_pushstring off=%#lx first=0x%08x",
+               (unsigned long)OFF_LUA_PUSHSTR, *(volatile uint32_t *)p);
+    }
+}
+
 // ---------------------------------------------------------------- ★★★ v6.91 C 方案：模块直接执行进 VM
 // 与 setOnion 字典注入的本质区别：字典条目 vendor require 链永不引用（11-18 解包
 // 实锤），永远不执行；这里把模块源码当 vendor 模块直接执行，顶层 function 定义
@@ -13803,6 +14022,7 @@ static void *bs_cardwatch(void *arg) {
     bs_neutralize_st_setter(base);                // ★ v6.42e：厂商 state 写入点 nop（同页累积）
     bs_install_state_hook(base);                  // ★ v6.85：hook bb_set_script_state 抓 Lua 错误串
     bs_install_center_stop_hook(base);            // ★ v6.96：中控停止同步取证（8235 根治）
+    bs_install_probe_hooks(base);                 // ★ v7.0.132：1.3.0 反注入探针监控（线程数/镜像表）
     // ★★★★★ v6.93（2026-11-18）：plan-C exec **禁用** —— v6.92 实测翻车根因定论。
     //   bb_load_one_module（vendor require 装载器 @+0xb948）对返回 nil 的 chunk 走
     //   pushboolean+pushvalue+setfield 路径且**全程无栈平衡**（capstone 实锤，
