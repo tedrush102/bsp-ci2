@@ -763,7 +763,7 @@ jobs:
           echo "=== probe variant carries the lock banner + own version tag ==="
           strings bs_unlock_probe.dylib | grep -q "probe-locked build, MODE_UNLOCK not compiled" \
             || (echo "MISSING v6.62 probe-lock banner" && exit 1)
-          strings bs_unlock_probe.dylib | grep -qE "v6\.124p|v7\.0\.13[01]p" || (echo "MISSING probe version tag (v6.124p / v7.0.130p)" && exit 1)
+          strings bs_unlock_probe.dylib | grep -qE "v6\.124p|v7\.0\.13[0-9]p" || (echo "MISSING probe version tag (v6.124p / v7.0.130p+)" && exit 1)
 
           echo "=== full build must NOT carry the lock banner (macro really gated) ==="
           if strings bs_unlock.dylib | grep -q "probe-locked build"; then
