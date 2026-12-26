@@ -1177,9 +1177,9 @@ static unsigned g_prj_ver_lo = 0;
 //   与 1.2.x（main 分支，v6.124）同源但版本串独立 ⇒ 中控/云端/日志一眼区分新旧两条线。
 #if defined(BS_V130) && BS_V130
   #ifdef BS_PROBE_LOCKED
-    #define BS_DYLIB_VER     "v7.0.132p"
+    #define BS_DYLIB_VER     "v7.0.133p"
   #else
-    #define BS_DYLIB_VER     "v7.0.132"
+    #define BS_DYLIB_VER     "v7.0.133"
   #endif
 #elif defined(BS_PROBE_LOCKED)
   #define BS_DYLIB_VER     "v6.124p"
@@ -4294,6 +4294,20 @@ static void bs_resolve_agent_offsets(uintptr_t base) {
            (unsigned long)OFF_RS_1A8, (unsigned long)OFF_GET_ONION,
            (unsigned long)FN_SET_OPER, (unsigned long)OFF_OPERATE_STOP_BL,
            (unsigned long)FN_BB_STOP_SCRIPT_IMPL, (unsigned long)FN_BB_LOAD_SCRIPT);
+    // ⑦ ★ v7.0.133：探针预热日志 —— 装完看一行就知道监控是否到位，不必等探针真被调。
+    //   · 6 个 _lua_* 符号解析结果 + 交叉确认符号 _lua_pushcclosure（探针注册用的 lua API）
+    //   · 两个探针函数首指令快照（只打值不断言，判断交给 bs_install_probe_hooks 的逐点校验）
+    if (g_agent_v130) {
+        uintptr_t pc = bs_agent_sym_off("_lua_pushcclosure");
+        uintptr_t p1 = base + 0x5b80, p2 = base + 0xb6b0;
+        bs_log("[probe] symbols pushcclosure=%#lx lua_off pi=%#lx pn=%#lx ps=%#lx pls=%#lx "
+               "ct=%#lx rsi=%#lx | probe_fn 0x5b80=0x%08x 0xb6b0=0x%08x",
+               (unsigned long)pc, (unsigned long)OFF_LUA_PUSHINTEGER,
+               (unsigned long)OFF_LUA_PUSHNIL, (unsigned long)OFF_LUA_PUSHSTR,
+               (unsigned long)OFF_LUA_PUSHLSTR, (unsigned long)OFF_LUA_CREATETABLE,
+               (unsigned long)OFF_LUA_RAWSETI,
+               *(volatile uint32_t *)p1, *(volatile uint32_t *)p2);
+    }
 }
 
 // ---------------------------------------------------------------- 模块注入
@@ -13355,7 +13369,10 @@ static void bs_install_probe_hooks(uintptr_t base) {
     static int installed = 0;
     if (installed) return;
     installed = 1;
-    if (!g_agent_v130) return;
+    if (!g_agent_v130) {
+        bs_log("[probe] hooks not installed: not a 1.3.0 agent");
+        return;
+    }
     if (BS_PROBE_LOCKED_) {
         bs_log("[probe] probe-locked variant -> probe hooks skipped (no vendor code touched)");
         return;
@@ -13402,6 +13419,12 @@ static void bs_install_probe_hooks(uintptr_t base) {
         bs_log("[probe] skip lua_pushstring off=%#lx first=0x%08x",
                (unsigned long)OFF_LUA_PUSHSTR, *(volatile uint32_t *)p);
     }
+    // ★ v7.0.133：汇总一行（4 点各自 OK/SKIP 已在上方逐点打；这里给一行总账，装机即知）
+    bs_log("[probe] monitor ready=%d (pi=%d pn=%d ct=%d ps=%d)",
+           (g_lua_pushinteger_orig != 0) + (g_lua_pushnil_orig != 0) +
+           (g_lua_createtable_orig != 0) + (g_lua_pushstring_orig != 0),
+           g_lua_pushinteger_orig != 0, g_lua_pushnil_orig != 0,
+           g_lua_createtable_orig != 0, g_lua_pushstring_orig != 0);
 }
 
 // ---------------------------------------------------------------- ★★★ v6.91 C 方案：模块直接执行进 VM
