@@ -105,6 +105,41 @@ jobs:
           assert any('Security' in v for k, v in found if k == 'LC_LOAD_DYLIB'), 'missing Security link'
           PY
 
+      - name: Ad-hoc codesign (ldid) — REQUIRED by AMFI on device
+        run: |
+          set -euo pipefail
+          # ★ iOS 加载未签名 dylib 会被 AMFI 直接拒（TrollStore 环境也要 adhoc 签名）。
+          #   历史 _art_v130/131/136 产物全部带 LC_CODE_SIGNATURE，本通道补上。
+          sudo apt-get install -y -qq libplist-utils 2>/dev/null || true
+          LDI_URL="https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_linux_x86_64"
+          curl -sSL -o /tmp/ldid "$LDI_URL" || true
+          if [ ! -s /tmp/ldid ]; then
+            echo "release asset 404, fallback to building from source"
+            sudo apt-get install -y -qq git make g++ libssl-dev
+            git clone --depth 1 https://github.com/ProcursusTeam/ldid /tmp/ldid-src
+            make -C /tmp/ldid-src -j"$(nproc)"
+            cp /tmp/ldid-src/ldid /tmp/ldid
+          fi
+          chmod +x /tmp/ldid
+          /tmp/ldid -h 2>&1 | head -3 || true
+          cp bs_unlock.dylib bs_unlock.unsigned.dylib
+          /tmp/ldid -S bs_unlock.dylib
+          echo "--- after signing ---"
+          ls -l bs_unlock.dylib
+          python3 - <<'PY'
+          import struct
+          d = open('bs_unlock.dylib','rb').read()
+          ncmds = struct.unpack('<I', d[16:20])[0]
+          off, sig = 32, None
+          for _i in range(ncmds):
+              cmd, sz = struct.unpack('<II', d[off:off+8])
+              if cmd == 0x1d:
+                  sig = struct.unpack('<II', d[off+8:off+16])
+              off += sz
+          assert sig, 'LC_CODE_SIGNATURE missing after ldid'
+          print(f'OK LC_CODE_SIGNATURE dataoff={sig[0]} datasize={sig[1]} total={len(d)}')
+          PY
+
       - name: Check version string + v137 patch markers
         run: |
           set -euo pipefail
@@ -124,5 +159,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: dylib-linux
-          path: bs_unlock.dylib
+          path: |
+            bs_unlock.dylib
+            bs_unlock.unsigned.dylib
           retention-days: 7
