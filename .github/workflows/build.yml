@@ -59,7 +59,7 @@ jobs:
       - name: Sanity strings
         run: |
           strings bs_unlock.dylib | grep -q "keyhunt" || (echo "MISSING keyhunt" && exit 1)
-          strings bs_unlock.dylib | grep -qE "v6\.124|v7\.0\.13[01]" || (echo "MISSING version tag (v6.124 / v7.0.130)" && exit 1)
+          strings bs_unlock.dylib | grep -qE "v6\.124|v7\.0\.13[0-9]" || (echo "MISSING version tag (v6.124 / v7.0.130)" && exit 1)
           strings bs_unlock.dylib | grep -q "\[eng\] agent profile=" || (echo "MISSING v7.0.130 engine offset resolver" && exit 1)
           strings bs_unlock.dylib | grep -q "self OPER_STOP passthrough" || (echo "MISSING v7.0.130 self-stop suppression" && exit 1)
           strings bs_unlock.dylib | grep -q "vm_protect RW|COPY fail" || (echo "MISSING v7.0.131 text-patch vm_protect(COPY) channel" && exit 1)
@@ -388,7 +388,7 @@ jobs:
           strings bs_unlock.dylib | grep -q "hard-fail CLEARED by center run evidence" || (echo "MISSING v6.66 hard-fail clear on center run" && exit 1)
           # ★ v6.67：func-nil 是本 dylib 唯一允许的自动运行路径
           strings bs_unlock.dylib | grep -q "func-nil EXEMPT: hard-fail bypassed" || (echo "MISSING v6.67 func-nil hard-fail exemption" && exit 1)
-          strings bs_unlock.dylib | grep -qE "v6\.124|v7\.0\.13[01]" || (echo "MISSING version tag (v6.124 / v7.0.130)" && exit 1)
+          strings bs_unlock.dylib | grep -qE "v6\.124|v7\.0\.13[0-9]" || (echo "MISSING version tag (v6.124 / v7.0.130)" && exit 1)
           if strings bs_unlock.dylib | grep -q "v6\.99p2"; then echo "STALE: v6.99p2 banner still present" && exit 1; fi
           # ★ v6.96：中控停止同步取证（8235「停了又自己跑」根治，2026-11-24）
           strings bs_unlock.dylib | grep -q "center stop operate captured" || (echo "MISSING v6.96 center-stop sync" && exit 1)

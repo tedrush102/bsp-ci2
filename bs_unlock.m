@@ -1177,9 +1177,9 @@ static unsigned g_prj_ver_lo = 0;
 //   与 1.2.x（main 分支，v6.124）同源但版本串独立 ⇒ 中控/云端/日志一眼区分新旧两条线。
 #if defined(BS_V130) && BS_V130
   #ifdef BS_PROBE_LOCKED
-    #define BS_DYLIB_VER     "v7.0.133p"
+    #define BS_DYLIB_VER     "v7.0.134p"
   #else
-    #define BS_DYLIB_VER     "v7.0.133"
+    #define BS_DYLIB_VER     "v7.0.134"
   #endif
 #elif defined(BS_PROBE_LOCKED)
   #define BS_DYLIB_VER     "v6.124p"
@@ -4215,12 +4215,33 @@ static uintptr_t OFF_LUA_CREATETABLE = 0;   // _lua_createtable（镜像表）
 static uintptr_t OFF_LUA_RAWSETI     = 0;   // _lua_rawseti（表项写入）
 
 /// 取「符号的 base 相对偏移」；不在本镜像内/取不到返回 0。
-static uintptr_t bs_agent_sym_off(const char *name) {
+/// ★ v7.0.134（2026-12-26）：两段式 —— dlsym(RTLD_DEFAULT) 优先，失败回退直接遍历
+///   g_base 镜像自己的 export trie（bs_image_export）。
+///   31.215 实测（v7.0.133）：`g_script_state` 等 dlsym 能拿到，但 6 个 `_lua_*` 恒为 0
+///   （类似 interpose/重绑定环境下 RTLD_DEFAULT 查而 dylib 并不依赖这些符号时的丢失）。
+///   Agent 471392 的 export trie 实测确实导出全部 `_lua_*`（760 导出含 307 个 lua 名），
+///   自家镜像的 trie 是零风险的纯内存读，作为 dlsym 的兜底/主路。
+static void *bs_image_export_agent(const char *name);
+static uintptr_t bs_agent_sym_off_dlsym(const char *name) {
     void *p = dlsym(RTLD_DEFAULT, name);
     if (!p) return 0;
     uintptr_t a = (uintptr_t)p & 0x0000FFFFFFFFFFFFULL;   // 去 arm64e PAC / TBI 高位
     if (g_base && a > g_base && (a - g_base) < 0x2000000ULL)
         return a - g_base;
+    return 0;
+}
+static uintptr_t bs_agent_sym_off(const char *name) {
+    uintptr_t o = bs_agent_sym_off_dlsym(name);
+    if (o) return o;
+    /* dlsym 失败/越界 → 直接遍历 Agent 镜像自己的 export trie（纯读，零副作用） */
+    if (g_base) {
+        void *sp = bs_image_export_agent(name);
+        if (sp) {
+            uintptr_t a = (uintptr_t)sp & 0x0000FFFFFFFFFFFFULL;
+            if (a > g_base && (a - g_base) < 0x2000000ULL)
+                return a - g_base;
+        }
+    }
     return 0;
 }
 
@@ -4297,6 +4318,7 @@ static void bs_resolve_agent_offsets(uintptr_t base) {
     // ⑦ ★ v7.0.133：探针预热日志 —— 装完看一行就知道监控是否到位，不必等探针真被调。
     //   · 6 个 _lua_* 符号解析结果 + 交叉确认符号 _lua_pushcclosure（探针注册用的 lua API）
     //   · 两个探针函数首指令快照（只打值不断言，判断交给 bs_install_probe_hooks 的逐点校验）
+    // ★ v7.0.134：同处额外打一行 dlsym 原值 vs trie 兜底值 —— 定 dlsym 失败根因用，稳定后删。
     if (g_agent_v130) {
         uintptr_t pc = bs_agent_sym_off("_lua_pushcclosure");
         uintptr_t p1 = base + 0x5b80, p2 = base + 0xb6b0;
@@ -4307,6 +4329,17 @@ static void bs_resolve_agent_offsets(uintptr_t base) {
                (unsigned long)OFF_LUA_PUSHLSTR, (unsigned long)OFF_LUA_CREATETABLE,
                (unsigned long)OFF_LUA_RAWSETI,
                *(volatile uint32_t *)p1, *(volatile uint32_t *)p2);
+        {
+            void *dp = dlsym(RTLD_DEFAULT, "_lua_pushinteger");
+            void *tp = bs_image_export_agent("_lua_pushinteger");
+            uintptr_t da = (uintptr_t)dp & 0x0000FFFFFFFFFFFFULL;
+            uintptr_t ta = (uintptr_t)tp & 0x0000FFFFFFFFFFFFULL;
+            bs_log("[probe] diag _lua_pushinteger: dlsym=%p (off=%#lx) trie=%p (off=%#lx) base=%p "
+                   "mh=0x%08x",
+                   dp, (unsigned long)(da > base ? da - base : 0),
+                   tp, (unsigned long)(ta > base ? ta - base : 0),
+                   (void *)base, *(volatile uint32_t *)base);
+        }
     }
 }
 
@@ -11191,6 +11224,22 @@ static void *bs_image_export(const struct mach_header_64 *mh, intptr_t slide,
     return c.hit;
 }
 
+/// ★ v7.0.134：从 g_base 所在的 Agent 镜像自己的 export trie 里找符号（纯内存读）。
+///   bs_image_export 的 slide 参数 = mach header 运行期地址（见 bs_trie_walk 注释），
+///   对普通 dylib/可执行镜像（非 dyld shared cache）叶子地址算法 = base + offset。
+static void *bs_image_export_agent(const char *name) {
+    if (!g_base || !name || !name[0]) return NULL;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)g_base;
+    if (mh->magic != MH_MAGIC_64) return NULL;
+    char sym[256];
+    sym[0] = '_';
+    strncpy(sym + 1, name, sizeof(sym) - 2);
+    sym[sizeof(sym) - 1] = 0;
+    void *sp = bs_image_export(mh, (intptr_t)g_base, name);
+    if (!sp) sp = bs_image_export(mh, (intptr_t)g_base, sym);
+    return sp;
+}
+
 static void *bs_try_image_dlsym(const char *name) {
     /* ★ v6.99：只走白名单里这 4 个镜像的 export trie。
        ① 纯内存读，零 dlopen、零副作用（按真实路径 dlopen 会触发一次
@@ -13379,15 +13428,19 @@ static void bs_install_probe_hooks(uintptr_t base) {
     }
     // 校验入口字节（1.3.0 实测：pushinteger/pushnil 都是 ldr x8,[x0,#0x10] = 0xf9400808；
     //  createtable = 0xa9bd57f6；pushstring = 0xa9be4ff4）——不符只跳过该点
+    // ★ v7.0.134：off==0 时不读 base+0（那是 Mach-O magic 0xfeedfacf，日志会误导）
+    #define BS_FIRST_AT(off) ((off) ? *(volatile uint32_t *)(base + (off)) : 0u)
     uintptr_t p = base + OFF_LUA_PUSHINTEGER;
     if (OFF_LUA_PUSHINTEGER && (*(volatile uint32_t *)p) == 0xf9400808u) {
         g_lua_pushinteger_orig = (int (*)(void *, long long))p;
         if (bs_install_abs_stub(p, (uintptr_t)&bs_lua_pushinteger_hook) == 0)
             bs_log("[probe] hook lua_pushinteger @+%#lx OK", (unsigned long)OFF_LUA_PUSHINTEGER);
         else bs_log("[probe] hook lua_pushinteger @+%#lx FAIL", (unsigned long)OFF_LUA_PUSHINTEGER);
-    } else {
+    } else if (OFF_LUA_PUSHINTEGER) {
         bs_log("[probe] skip lua_pushinteger off=%#lx first=0x%08x",
-               (unsigned long)OFF_LUA_PUSHINTEGER, *(volatile uint32_t *)p);
+               (unsigned long)OFF_LUA_PUSHINTEGER, BS_FIRST_AT(OFF_LUA_PUSHINTEGER));
+    } else {
+        bs_log("[probe] skip lua_pushinteger off=0 (unresolved)");
     }
     p = base + OFF_LUA_CREATETABLE;
     if (OFF_LUA_CREATETABLE && (*(volatile uint32_t *)p) == 0xa9bd57f6u) {
@@ -13395,9 +13448,11 @@ static void bs_install_probe_hooks(uintptr_t base) {
         if (bs_install_abs_stub(p, (uintptr_t)&bs_lua_createtable_hook) == 0)
             bs_log("[probe] hook lua_createtable @+%#lx OK", (unsigned long)OFF_LUA_CREATETABLE);
         else bs_log("[probe] hook lua_createtable @+%#lx FAIL", (unsigned long)OFF_LUA_CREATETABLE);
-    } else {
+    } else if (OFF_LUA_CREATETABLE) {
         bs_log("[probe] skip lua_createtable off=%#lx first=0x%08x",
-               (unsigned long)OFF_LUA_CREATETABLE, *(volatile uint32_t *)p);
+               (unsigned long)OFF_LUA_CREATETABLE, BS_FIRST_AT(OFF_LUA_CREATETABLE));
+    } else {
+        bs_log("[probe] skip lua_createtable off=0 (unresolved)");
     }
     p = base + OFF_LUA_PUSHNIL;
     if (OFF_LUA_PUSHNIL && (*(volatile uint32_t *)p) == 0xf9400808u) {
@@ -13405,9 +13460,11 @@ static void bs_install_probe_hooks(uintptr_t base) {
         if (bs_install_abs_stub(p, (uintptr_t)&bs_lua_pushnil_hook) == 0)
             bs_log("[probe] hook lua_pushnil @+%#lx OK", (unsigned long)OFF_LUA_PUSHNIL);
         else bs_log("[probe] hook lua_pushnil @+%#lx FAIL", (unsigned long)OFF_LUA_PUSHNIL);
-    } else {
+    } else if (OFF_LUA_PUSHNIL) {
         bs_log("[probe] skip lua_pushnil off=%#lx first=0x%08x",
-               (unsigned long)OFF_LUA_PUSHNIL, *(volatile uint32_t *)p);
+               (unsigned long)OFF_LUA_PUSHNIL, BS_FIRST_AT(OFF_LUA_PUSHNIL));
+    } else {
+        bs_log("[probe] skip lua_pushnil off=0 (unresolved)");
     }
     p = base + OFF_LUA_PUSHSTR;
     if (OFF_LUA_PUSHSTR && (*(volatile uint32_t *)p) == 0xa9be4ff4u) {
@@ -13415,9 +13472,11 @@ static void bs_install_probe_hooks(uintptr_t base) {
         if (bs_install_abs_stub(p, (uintptr_t)&bs_lua_pushstring_hook) == 0)
             bs_log("[probe] hook lua_pushstring @+%#lx OK", (unsigned long)OFF_LUA_PUSHSTR);
         else bs_log("[probe] hook lua_pushstring @+%#lx FAIL", (unsigned long)OFF_LUA_PUSHSTR);
-    } else {
+    } else if (OFF_LUA_PUSHSTR) {
         bs_log("[probe] skip lua_pushstring off=%#lx first=0x%08x",
-               (unsigned long)OFF_LUA_PUSHSTR, *(volatile uint32_t *)p);
+               (unsigned long)OFF_LUA_PUSHSTR, BS_FIRST_AT(OFF_LUA_PUSHSTR));
+    } else {
+        bs_log("[probe] skip lua_pushstring off=0 (unresolved)");
     }
     // ★ v7.0.133：汇总一行（4 点各自 OK/SKIP 已在上方逐点打；这里给一行总账，装机即知）
     bs_log("[probe] monitor ready=%d (pi=%d pn=%d ct=%d ps=%d)",
@@ -13425,6 +13484,7 @@ static void bs_install_probe_hooks(uintptr_t base) {
            (g_lua_createtable_orig != 0) + (g_lua_pushstring_orig != 0),
            g_lua_pushinteger_orig != 0, g_lua_pushnil_orig != 0,
            g_lua_createtable_orig != 0, g_lua_pushstring_orig != 0);
+    #undef BS_FIRST_AT
 }
 
 // ---------------------------------------------------------------- ★★★ v6.91 C 方案：模块直接执行进 VM
