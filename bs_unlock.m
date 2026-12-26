@@ -1177,14 +1177,14 @@ static unsigned g_prj_ver_lo = 0;
 //   与 1.2.x（main 分支，v6.124）同源但版本串独立 ⇒ 中控/云端/日志一眼区分新旧两条线。
 #if defined(BS_V130) && BS_V130
   #ifdef BS_PROBE_LOCKED
-    #define BS_DYLIB_VER     "v7.0.135p"
+    #define BS_DYLIB_VER     "v7.0.136p"
   #else
-    #define BS_DYLIB_VER     "v7.0.135"
+    #define BS_DYLIB_VER     "v7.0.136"
   #endif
 #elif defined(BS_PROBE_LOCKED)
-  #define BS_DYLIB_VER     "v7.0.135p"
+  #define BS_DYLIB_VER     "v7.0.136p"
 #else
-  #define BS_DYLIB_VER     "v7.0.135"
+  #define BS_DYLIB_VER     "v7.0.136"
 #endif
 // ★★★★★ v6.121（2026-12-16）：注入的模块 NSData 必须补结尾 \0 —— func-nil 残留根因。
 //   厂商 wait_call_module 是 `[dict[name] bytes] -> strlen() -> lua_load`，要求数据是
@@ -1441,6 +1441,11 @@ static int g_mode = MODE_UNLOCK;
 // ★ v7.0.135：logger 请求运行的通道（/tmp/.bs_want_run -> OPER_START；ack 写 /tmp/.bs_want_ack）
 static void bs_want_tick(uintptr_t base);
 static void bs_want_ack(int force, const char *why);
+// ★ v7.0.136：跨线程 pending（Agent 循环线程里消费）+ 可选 force（/tmp/.bs_want_force）
+static volatile int s_want_pending = 0;
+static volatile int s_want_pending_force = 0;
+static int bs_want_force_file(void);
+static void bs_want_oper_word(uintptr_t base);
 
 // ★ v6.4：密钥字典快照（纯 C 副本，probe 线程只读它，避免裸线程反复碰 ObjC 字典）
 static unsigned char g_mh_snap[MH_SNAP_MAX][35];   // [3B ver][32B val]
@@ -4217,6 +4222,8 @@ static uintptr_t OFF_LUA_PUSHSTR     = 0;   // _lua_pushstring（镜像路径字
 static uintptr_t OFF_LUA_PUSHLSTR    = 0;   // _lua_pushlstring（1.3.0 @0x1ed78）
 static uintptr_t OFF_LUA_CREATETABLE = 0;   // _lua_createtable（镜像表）
 static uintptr_t OFF_LUA_RAWSETI     = 0;   // _lua_rawseti（表项写入）
+static uintptr_t OFF_CHECK_OPER       = 0;   // ★ v7.0.136：_check_user_script_operate（1.3.0 0x10b78）
+static uintptr_t OFF_WANT_OPER_WORD   = 0x5d990; // ★ v7.0.136：g_user_script_operate（1.3.0 操作字；dlsym 失败用画像）
 
 /// 取「符号的 base 相对偏移」；不在本镜像内/取不到返回 0。
 /// ★ v7.0.134（2026-12-26）：两段式 —— dlsym(RTLD_DEFAULT) 优先，失败回退直接遍历
@@ -4311,6 +4318,20 @@ static void bs_resolve_agent_offsets(uintptr_t base) {
     if ((o = bs_agent_sym_off("_lua_pushlstring")))  OFF_LUA_PUSHLSTR = o;
     if ((o = bs_agent_sym_off("_lua_createtable")))  OFF_LUA_CREATETABLE = o;
     if ((o = bs_agent_sym_off("_lua_rawseti")))      OFF_LUA_RAWSETI = o;
+    // ★ v7.0.136：操作检查器（1.3.0 画像 0x10b78；dlsym 好名优先）+ 操作字
+    if ((o = bs_agent_sym_off("check_user_script_operate"))) OFF_CHECK_OPER = o;
+    else if (g_agent_v130) OFF_CHECK_OPER = 0x10b78;
+    else OFF_CHECK_OPER = 0;
+    {
+        int *uw = (int *)dlsym(RTLD_DEFAULT, "g_user_script_operate");
+        if (uw) {
+            uintptr_t a = (uintptr_t)uw & 0x0000FFFFFFFFFFFFULL;
+            if (a > base && (a - base) < 0x2000000ULL) OFF_WANT_OPER_WORD = a - base;
+        }
+        bs_log("[req] check_oper=%#lx oper_word=%#lx check_first=0x%08x",
+               (unsigned long)OFF_CHECK_OPER, (unsigned long)OFF_WANT_OPER_WORD,
+               (unsigned)(OFF_CHECK_OPER ? *(volatile uint32_t *)(base + OFF_CHECK_OPER) : 0));
+    }
     bs_log("[eng] agent profile=%s base=%p off mh=%#lx state=%#lx run=%#lx dict=%#lx "
            "rs=%#lx onionfn=%#lx setoper=%#lx stopbl=%#lx stopimpl=%#lx load=%#lx",
            g_agent_v130 ? "1.3.0(471392)" : "1.2.x(411328/413632)",
@@ -9613,24 +9634,61 @@ static void bs_want_ack(int force, const char *why) {
     bs_log("[req] %s", buf);
 }
 
+static volatile int g_check_oper_hooked = 0;
+static int bs_want_force_file(void) {
+    struct stat st;
+    return (stat("/tmp/.bs_want_force", &st) == 0) ? 1 : 0;
+}
+
 static void bs_want_tick(uintptr_t base) {
     long mt = bs_want_mtime();
     if (mt > 0 && mt != s_want_seen) {
         s_want_seen = mt;
-        bs_log("[req] want-run mtime=%ld base=%p setoper_off=%#lx",
-               mt, (void *)base, (unsigned long)FN_SET_OPER);
-        if (base && FN_SET_OPER) {
+        int force = bs_want_force_file();
+        bs_log("[req] want-run mtime=%ld base=%p setoper=%#lx checkoper=%#lx word=%#lx force=%d mode=%d hooked=%d",
+               mt, (void *)base, (unsigned long)FN_SET_OPER, (unsigned long)OFF_CHECK_OPER,
+               (unsigned long)OFF_WANT_OPER_WORD, force, (int)g_mode, g_check_oper_hooked);
+        if (base && g_check_oper_hooked) {
+            // 在 Agent 循环线程（_check_user_script_operate 入口壳）消费；写 0 后原厂自己读 0 → case0
+            s_want_pending_force = force;
+            s_want_pending = 1;
+            bs_log("[req] queued want-run (#%ld next tick) force=%d", s_want_started + 1, force);
+            bs_want_ack(1, "queued");
+            return;
+        }
+        if (base && FN_SET_OPER && (g_mode == MODE_UNLOCK || force)) {
+            // 壳没装上时退回旧路径（watchdog 线程直调 set_user_script_operate(0)）
             ((void (*)(int))(base + FN_SET_OPER))(OPER_START);
             s_want_started++;
-            bs_log("[req] OPER_START issued (#%ld) -> set_user_script_operate(0)", s_want_started);
+            bs_log("[req] OPER_START issued (#%ld) [direct set_user_script_operate] ", s_want_started);
             bs_want_ack(1, "after-oper");
             return;
         }
-        bs_log("[req] no base/setoper -> skip");
-        bs_want_ack(1, "skip-no-base");
+        bs_log("[req] no path: base=%p setoper=%#lx mode=%d force=%d", (void *)base,
+               (unsigned long)FN_SET_OPER, (int)g_mode, force);
+        bs_want_ack(1, "skip-no-path");
         return;
     }
     bs_want_ack(0, "heartbeat");
+}
+
+// 在 _check_user_script_operate 入口壳里调用（Agent 主循环线程）
+static void bs_want_oper_word(uintptr_t base) {
+    if (!base || !s_want_pending) return;
+    int force = s_want_pending_force;
+    int gm = (int)g_mode;
+    if (gm != MODE_UNLOCK && !force) {
+        bs_log("[req] pending dropped: mode=%d!=UNLOCK and no force", gm);
+        s_want_pending = 0;
+        return;
+    }
+    volatile int *word = (volatile int *)(base + OFF_WANT_OPER_WORD);
+    *word = OPER_START;   // 原厂检查器马上读到 0 → case0 启动
+    s_want_pending = 0;
+    s_want_started++;
+    bs_log("[req] OPER_START delivered (#%ld) word=%#lx mode=%d force=%d -> vendor case0",
+           s_want_started, (unsigned long)OFF_WANT_OPER_WORD, gm, force);
+    bs_want_ack(1, "delivered");
 }
 
 static void *bs_watchdog(void *arg) {
@@ -13552,6 +13610,8 @@ static void bs_lua_pushstring_hook(void *L, const char *s) {
 }
 
 // 在 target 处装 16B 绝对跳转桩（照抄 bs_install_state_hook 的桩格式）
+static void *bs_make_trampoline(uintptr_t va, int n_insns);
+
 static int bs_install_abs_stub(uintptr_t target, uintptr_t fn) {
     uint32_t cur = *(volatile uint32_t *)target;
     if (cur == 0 || cur == 0xffffffffu) return -1;
@@ -13561,6 +13621,40 @@ static int bs_install_abs_stub(uintptr_t target, uintptr_t fn) {
     stub[2] = (uint32_t)(fn & 0xffffffffu);
     stub[3] = (uint32_t)(fn >> 32);
     return bs_patch_text_quad(target, stub);
+}
+
+// ★ v7.0.136：_check_user_script_operate 入口（16B 绝对桩 + 4 条原指令 trampoline）
+static void *g_check_oper_tramp = 0;
+static void *g_check_oper_base = 0;
+static void bs_check_oper_hook(void) {
+    uintptr_t b = (uintptr_t)g_check_oper_base;
+    if (b && s_want_pending) bs_want_oper_word(b);
+    if (g_check_oper_tramp) ((void (*)(void))g_check_oper_tramp)();
+}
+
+// 装：入口前 4 条指令（sub sp / 3×stp，无 PC 相对）→ trampoline；入口打 16B 绝对桩
+static void bs_install_check_oper_hook(uintptr_t base) {
+    if (g_check_oper_hooked) return;
+    uintptr_t site = OFF_CHECK_OPER ? (base + OFF_CHECK_OPER) : 0;
+    if (!site) { bs_log("[req] check_oper unresolved -> no hook"); return; }
+    uint32_t w0 = *(volatile uint32_t *)site;
+    // 校验 1.3.0 入口首 4 条 = sub sp,sp,#0x70 / stp x22,x21,[sp,#0x40] / stp x20,x19,[sp,#0x50] / stp x29,x30,[sp,#0x60]
+    if (w0 != 0xd103c3ffu && w0 != 0xd10143ffu && w0 != 0xd10043ffu && (w0 & 0xffc003ffu) != 0xd10003ffu) {
+        bs_log("[req] check_oper first insn 0x%08x unexpected -> skip hook", w0);
+        return;
+    }
+    void *tramp = bs_make_trampoline(site, 4);
+    if (!tramp) { bs_log("[req] check_oper trampoline failed -> skip hook"); return; }
+    g_check_oper_tramp = tramp;
+    g_check_oper_base = (void *)base;
+    if (bs_install_abs_stub(site, (uintptr_t)&bs_check_oper_hook) == 0) {
+        g_check_oper_hooked = 1;
+        bs_log("[req] hook check_user_script_operate @+%#lx OK (first=0x%08x tramp=%p)",
+               (unsigned long)OFF_CHECK_OPER, w0, tramp);
+    } else {
+        bs_log("[req] hook check_user_script_operate @+%#lx FAIL (first=0x%08x)",
+               (unsigned long)OFF_CHECK_OPER, w0);
+    }
 }
 
 static void bs_install_probe_hooks(uintptr_t base) {
@@ -13575,6 +13669,7 @@ static void bs_install_probe_hooks(uintptr_t base) {
         bs_log("[probe] probe-locked variant -> probe hooks skipped (no vendor code touched)");
         return;
     }
+    bs_install_check_oper_hook(base);   // ★ v7.0.136：want-run 投递点（Agent 主循环线程内消费）
     // 校验入口字节（1.3.0 实测：pushinteger/pushnil 都是 ldr x8,[x0,#0x10] = 0xf9400808；
     //  createtable = 0xa9bd57f6；pushstring = 0xa9be4ff4）——不符只跳过该点
     // ★ v7.0.134：off==0 时不读 base+0（那是 Mach-O magic 0xfeedfacf，日志会误导）
