@@ -674,6 +674,13 @@
 //     -framework Foundation -install_name @rpath/bs_unlock.dylib -o bs_unlock.dylib bs_unlock.m
 
 #import <Foundation/Foundation.h>
+// ★ v7.0.137：显式引入 CoreGraphics 只为拿到 CGFloat。
+//   动因：theos 精简 SDK（Linux 交叉编译通道用）的 Foundation.framework/Headers
+//   里没有 NSGeometry.h，而 Foundation.h 会 import 它 —— 于是 CGFloat 未定义，
+//   源码 11903 行的 `- (CGFloat)alpha;` 报 "expected a type"。
+//   macOS 官方 SDK 有 NSGeometry.h 所以一直没暴露。显式引入后两条通道都能编。
+//   只引 CGBase.h 不引整套 CoreGraphics，避免多拉一堆头 + 无意中引入 CG 符号依赖。
+#import <CoreGraphics/CGBase.h>
 #import <mach-o/dyld.h>
 #include <mach-o/loader.h>   // ★ v6.97：bs_image_export 解析 export trie
 #include <mach-o/nlist.h>
