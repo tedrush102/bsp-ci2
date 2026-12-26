@@ -11225,19 +11225,101 @@ static void *bs_image_export(const struct mach_header_64 *mh, intptr_t slide,
 }
 
 /// ★ v7.0.134：从 g_base 所在的 Agent 镜像自己的 export trie 里找符号（纯内存读）。
-///   bs_image_export 的 slide 参数 = mach header 运行期地址（见 bs_trie_walk 注释），
-///   对普通 dylib/可执行镜像（非 dyld shared cache）叶子地址算法 = base + offset。
+///   镜像布局（1.3.0 Agent）：__PAGEZERO vmaddr 0 / __TEXT vmaddr 0x100000000 fileoff 0
+///   / __DATA / __LINKEDIT vmaddr 0x100064000 fileoff 0x60000（bss 0x4000 导致
+///   vmaddr 与 fileoff 差 0x4000）。所以：
+///     · trie 地址：按所在段换算 = base + (seg.vmaddr - text.vmaddr) + (off - seg.fileoff)
+///     · 叶子地址：export trie 存的是完整 vmaddr（0x10001ed58）→ 加 slide
+///       (slide = base - text.vmaddr) 才是运行期地址（bs_trie_walk: c.slide + addr）。
+///   v7.0.133 的 diag 显示 trie=0 是因为把 mach header 地址当 slide 传给了 bs_off2addr。
+///   ★ v7.0.134b 修正（本地实测 trie 叶子值）：叶子存 0x1ed58（相对偏移），故
+///     c.slide = g_base（不是 g_base - text_vm）；trie 自身地址另按段换算。
 static void *bs_image_export_agent(const char *name) {
     if (!g_base || !name || !name[0]) return NULL;
     const struct mach_header_64 *mh = (const struct mach_header_64 *)g_base;
     if (mh->magic != MH_MAGIC_64) return NULL;
+    const struct load_command *lc = (const struct load_command *)(mh + 1);
+    uint64_t text_vm = 0;
+    int got_text = 0;
+    uint32_t i;
+    for (i = 0; i < mh->ncmds && i < 4096; i++) {
+        if (lc->cmdsize < 8) break;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
+            if (!got_text && !strncmp(sg->segname, "__TEXT", 16)) {
+                text_vm = sg->vmaddr; got_text = 1;
+            }
+        }
+        lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
+    }
+    if (!got_text) { text_vm = 0; }
+    // ★ 关键实测（2026-12-26 本地 trie 解析）：叶子地址是**相对本镜像的偏移**
+    //   （_lua_pushinteger -> 0x1ed58，不是 vmaddr 0x10001ed58），所以 c.slide 必须是
+    //   base（运行期 mach header 地址），bs_trie_walk 的 slide+addr 才是真地址。
+    //   而 trie 自身的 fileoff 换算走「段 vmaddr-text.vmaddr + (off-fileoff)」。
+    intptr_t slide = (intptr_t)g_base;
+
+    // 找 trie（LC_DYLD_INFO_ONLY.export_off 或 LC_DYLD_EXPORTS_TRIE.dataoff）
+    const uint8_t *trie = NULL;
+    uint32_t trie_sz = 0, trie_off = 0;
+    lc = (const struct load_command *)(mh + 1);
+    for (i = 0; i < mh->ncmds && i < 4096; i++) {
+        if (lc->cmdsize < 8) break;
+        if (lc->cmd == LC_DYLD_INFO_ONLY || lc->cmd == LC_DYLD_INFO) {
+            const struct dyld_info_command *d = (const struct dyld_info_command *)lc;
+            if (d->export_size) { trie_off = d->export_off; trie_sz = d->export_size; }
+        } else if (lc->cmd == LC_DYLD_EXPORTS_TRIE) {
+            const struct linkedit_data_command *d =
+                (const struct linkedit_data_command *)lc;
+            if (d->datasize) { trie_off = d->dataoff; trie_sz = d->datasize; }
+        }
+        lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
+    }
+    if (!trie_off || !trie_sz || trie_sz > (64u << 20)) return NULL;
+    // fileoff → 运行期地址：找所在段
+    lc = (const struct load_command *)(mh + 1);
+    for (i = 0; i < mh->ncmds && i < 4096; i++) {
+        if (lc->cmdsize < 8) break;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
+            if (sg->filesize && trie_off >= sg->fileoff &&
+                trie_off < sg->fileoff + sg->filesize) {
+                /* ★ 2026-12-26：fileoff→运行期 = base + (seg.vmaddr - __TEXT.vmaddr)
+                   + (off - seg.fileoff)。不能 base+seg.vmaddr（Agent 的 __TEXT.vmaddr=0x100000000
+                   会直接偏到 4GB 外，v7.0.133 trie=0 根因）。 */
+                trie = (const uint8_t *)(uintptr_t)
+                       (g_base + (uintptr_t)(sg->vmaddr - text_vm) +
+                        (uintptr_t)(trie_off - sg->fileoff));
+                break;
+            }
+        }
+        lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
+    }
+    if (!trie) return NULL;
+
     char sym[256];
     sym[0] = '_';
     strncpy(sym + 1, name, sizeof(sym) - 2);
     sym[sizeof(sym) - 1] = 0;
-    void *sp = bs_image_export(mh, (intptr_t)g_base, name);
-    if (!sp) sp = bs_image_export(mh, (intptr_t)g_base, sym);
-    return sp;
+
+    // 两种写法都试：原样（调用方带或不带下划线都覆盖）
+    const char *cands[3]; int nc = 0;
+    cands[nc++] = name;
+    if (name[0] != '_') cands[nc++] = sym;
+    for (int k = 0; k < nc; k++) {
+        struct bs_trie_ctx c;
+        char pfx[512];
+        c.trie  = trie;
+        c.end   = trie + trie_sz;
+        c.slide = slide;
+        c.want  = cands[k];
+        c.hit   = NULL;
+        c.budget = 200000;
+        pfx[0]  = 0;
+        bs_trie_walk(&c, trie, pfx, 0, 0);
+        if (c.hit) return c.hit;
+    }
+    return NULL;
 }
 
 static void *bs_try_image_dlsym(const char *name) {
