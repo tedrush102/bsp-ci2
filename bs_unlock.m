@@ -1177,14 +1177,14 @@ static unsigned g_prj_ver_lo = 0;
 //   与 1.2.x（main 分支，v6.124）同源但版本串独立 ⇒ 中控/云端/日志一眼区分新旧两条线。
 #if defined(BS_V130) && BS_V130
   #ifdef BS_PROBE_LOCKED
-    #define BS_DYLIB_VER     "v7.0.134p"
+    #define BS_DYLIB_VER     "v7.0.135p"
   #else
-    #define BS_DYLIB_VER     "v7.0.134"
+    #define BS_DYLIB_VER     "v7.0.135"
   #endif
 #elif defined(BS_PROBE_LOCKED)
-  #define BS_DYLIB_VER     "v6.124p"
+  #define BS_DYLIB_VER     "v7.0.135p"
 #else
-  #define BS_DYLIB_VER     "v6.124"
+  #define BS_DYLIB_VER     "v7.0.135"
 #endif
 // ★★★★★ v6.121（2026-12-16）：注入的模块 NSData 必须补结尾 \0 —— func-nil 残留根因。
 //   厂商 wait_call_module 是 `[dict[name] bytes] -> strlen() -> lua_load`，要求数据是
@@ -1437,6 +1437,10 @@ static volatile int g_need_inject = 0;
 
 // ★ v6.4：运行模式（conf `mode=probe` 切到真卡机只读雷达）
 static int g_mode = MODE_UNLOCK;
+
+// ★ v7.0.135：logger 请求运行的通道（/tmp/.bs_want_run -> OPER_START；ack 写 /tmp/.bs_want_ack）
+static void bs_want_tick(uintptr_t base);
+static void bs_want_ack(int force, const char *why);
 
 // ★ v6.4：密钥字典快照（纯 C 副本，probe 线程只读它，避免裸线程反复碰 ObjC 字典）
 static unsigned char g_mh_snap[MH_SNAP_MAX][35];   // [3B ver][32B val]
@@ -9567,6 +9571,68 @@ static void bs_spawnv(const char *path, char *const argv[]) {
 // ★ v6.24d：冷启 App 重建「启动服务」会话 —— ★ v6.24p 已废弃（原为崩溃重试状态机
 //   的升级动作，状态机已删）。函数体保留会导致 unused 警告，故整段移除。
 
+
+// ============================================================================
+// ★ v7.0.135：logger 请求「跑一次」通道（只加不停、只读 /tmp 文件）
+//   /tmp/.bs_want_run  内容 <epoch>\n ；mtime 变化 = 请求一次 OPER_START
+//     → 调厂商 set_user_script_operate(0)（与中控点「运行」同一路径；真正的启动由
+//       厂商自己的 _check_user_script_operate case0 → _bb_run_script_impl 完成）
+//   /tmp/.bs_want_ack  每 5s 写一行状态（epoch/pid/base/st/run/mode/started/probe 计数）
+//   回调在 watchdog 线程：script_operate 是全局锁保护的临界区，必须单线程调用。
+// ============================================================================
+static int    s_want_base_ok = 0;
+static long   s_want_seen    = 0;
+static long   s_want_started = 0;
+static long   s_want_last_ack = 0;
+
+static long bs_want_mtime(void) {
+    struct stat st;
+    if (stat("/tmp/.bs_want_run", &st) == 0) return (long)st.st_mtime;
+    return 0;
+}
+
+static void bs_want_ack(int force, const char *why) {
+    long now = (long)time(NULL);
+    if (!force && now - s_want_last_ack < 5) return;
+    s_want_last_ack = now;
+    uintptr_t base = g_base;
+    uint64_t st = 0; uint8_t run = 0;
+    if (base) {
+        volatile uint64_t *stp  = (volatile uint64_t *)(base + OFF_STATE);
+        volatile uint8_t  *runp = (volatile uint8_t  *)(base + OFF_RUN);
+        if (stp) st = *stp;
+        if (runp) run = *runp;
+    }
+    char buf[240];
+    int n = snprintf(buf, sizeof(buf),
+                     "t=%ld pid=%d why=%s base=%p st=%p run=%u mode=%d started=%ld want=%ld\n",
+                     now, (int)getpid(), why ? why : "-", (void *)base, (void *)st, (unsigned)run,
+                     (int)g_mode, s_want_started, s_want_seen);
+    int fd = open("/tmp/.bs_want_ack", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) { (void)!write(fd, buf, (size_t)n); close(fd); }
+    bs_log("[req] %s", buf);
+}
+
+static void bs_want_tick(uintptr_t base) {
+    long mt = bs_want_mtime();
+    if (mt > 0 && mt != s_want_seen) {
+        s_want_seen = mt;
+        bs_log("[req] want-run mtime=%ld base=%p setoper_off=%#lx",
+               mt, (void *)base, (unsigned long)FN_SET_OPER);
+        if (base && FN_SET_OPER) {
+            ((void (*)(int))(base + FN_SET_OPER))(OPER_START);
+            s_want_started++;
+            bs_log("[req] OPER_START issued (#%ld) -> set_user_script_operate(0)", s_want_started);
+            bs_want_ack(1, "after-oper");
+            return;
+        }
+        bs_log("[req] no base/setoper -> skip");
+        bs_want_ack(1, "skip-no-base");
+        return;
+    }
+    bs_want_ack(0, "heartbeat");
+}
+
 static void *bs_watchdog(void *arg) {
     uintptr_t base = (uintptr_t)arg;
     volatile uint64_t *stp  = (volatile uint64_t *)(base + OFF_STATE);
@@ -9641,6 +9707,7 @@ static void *bs_watchdog(void *arg) {
 
     for (;;) {
         sleep(WD_TICK_SECS);
+        bs_want_tick(base);   // ★ v7.0.135
 
         uint64_t st  = *stp;
         uint8_t  run = *runp;
@@ -14821,6 +14888,25 @@ static void *bs_cardwatch(void *arg) {
     return NULL;
 }
 
+static void *bs_req_probe_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        sleep(1);
+        // probe-locked 变体：只写 ack（状态日志），绝不发 OPER_START
+        struct stat st;
+        if (g_base && stat("/tmp/.bs_want_run", &st) == 0) {
+            static long s_pl_seen = 0;
+            long mt = (long)st.st_mtime;
+            if (mt > 0 && mt != s_pl_seen) {
+                s_pl_seen = mt;
+                bs_log("[req] probe-locked: want-run mtime=%ld IGNORED (no auto-start in probe variant)", mt);
+            }
+        }
+        bs_want_ack(0, "probe");
+    }
+    return NULL;
+}
+
 static void *bs_bootstrap(void *arg) {
     // 等 dyld 与 ObjC 运行时彻底就绪再动手
     sleep(2);
@@ -14943,6 +15029,9 @@ static void *bs_bootstrap(void *arg) {
                 }
             } else {
                 bs_log("[probe] sosync=0 -> follow disabled (fully passive)");
+            }
+            {   // ★ v7.0.135：probe-locked 变体也写 ack（只读 + 日志）
+                pthread_t trq; if (pthread_create(&trq, NULL, bs_req_probe_thread, NULL) == 0) pthread_detach(trq);
             }
             pthread_t tpr;
             if (pthread_create(&tpr, NULL, bs_probe_thread, (void *)g_base) == 0) {
