@@ -1177,14 +1177,14 @@ static unsigned g_prj_ver_lo = 0;
 //   与 1.2.x（main 分支，v6.124）同源但版本串独立 ⇒ 中控/云端/日志一眼区分新旧两条线。
 #if defined(BS_V130) && BS_V130
   #ifdef BS_PROBE_LOCKED
-    #define BS_DYLIB_VER     "v7.0.136p"
+    #define BS_DYLIB_VER     "v7.0.137p"
   #else
-    #define BS_DYLIB_VER     "v7.0.136"
+    #define BS_DYLIB_VER     "v7.0.137"
   #endif
 #elif defined(BS_PROBE_LOCKED)
-  #define BS_DYLIB_VER     "v7.0.136p"
+  #define BS_DYLIB_VER     "v7.0.137p"
 #else
-  #define BS_DYLIB_VER     "v7.0.136"
+  #define BS_DYLIB_VER     "v7.0.137"
 #endif
 // ★★★★★ v6.121（2026-12-16）：注入的模块 NSData 必须补结尾 \0 —— func-nil 残留根因。
 //   厂商 wait_call_module 是 `[dict[name] bytes] -> strlen() -> lua_load`，要求数据是
@@ -13569,6 +13569,8 @@ static void bs_probe_note(int which) {
     }
 }
 
+static __thread int t_probe_depth = 0;   // ★ v7.0.137 防重入护栏（双保险）
+
 // 原函数指针（安装时填，钩子内转发）
 static int  (*g_lua_pushinteger_orig)(void *L, long long n) = 0;
 static void (*g_lua_createtable_orig)(void *L, int narr, int nrec) = 0;
@@ -13587,18 +13589,34 @@ static int bs_lua_pushinteger_hook(void *L, long long n) {
             bs_log("[probe] lua_pushinteger n=%lld caller=%p", n, lr);
         }
     }
-    if (g_lua_pushinteger_orig) return g_lua_pushinteger_orig(L, n);
+    if (g_lua_pushinteger_orig) {
+        if (t_probe_depth > 8) return 0;   // 双保险：trampoline 若再失效也不会失控
+        t_probe_depth++;
+        int r = g_lua_pushinteger_orig(L, n);
+        t_probe_depth--;
+        return r;
+    }
     return 0;
 }
 static void bs_lua_createtable_hook(void *L, int narr, int nrec) {
     void *lr = __builtin_return_address(0);
     if (bs_probe_site(lr)) bs_probe_note(2);
-    if (g_lua_createtable_orig) g_lua_createtable_orig(L, narr, nrec);
+    if (g_lua_createtable_orig) {
+        if (t_probe_depth > 8) return;
+        t_probe_depth++;
+        g_lua_createtable_orig(L, narr, nrec);
+        t_probe_depth--;
+    }
 }
 static void bs_lua_pushnil_hook(void *L) {
     void *lr = __builtin_return_address(0);
     if (bs_probe_site(lr)) { g_probe_img_nil++; bs_probe_note(2); }
-    if (g_lua_pushnil_orig) g_lua_pushnil_orig(L);
+    if (g_lua_pushnil_orig) {
+        if (t_probe_depth > 8) return;
+        t_probe_depth++;
+        g_lua_pushnil_orig(L);
+        t_probe_depth--;
+    }
 }
 static void bs_lua_pushstring_hook(void *L, const char *s) {
     void *lr = __builtin_return_address(0);
@@ -13606,7 +13624,12 @@ static void bs_lua_pushstring_hook(void *L, const char *s) {
         g_probe_str_seen++;
         bs_log("[probe] image[%ld] %s", g_probe_str_seen, s);
     }
-    if (g_lua_pushstring_orig) g_lua_pushstring_orig(L, s);
+    if (g_lua_pushstring_orig) {
+        if (t_probe_depth > 8) return;
+        t_probe_depth++;
+        g_lua_pushstring_orig(L, s);
+        t_probe_depth--;
+    }
 }
 
 // 在 target 处装 16B 绝对跳转桩（照抄 bs_install_state_hook 的桩格式）
@@ -13622,6 +13645,33 @@ static int bs_install_abs_stub(uintptr_t target, uintptr_t fn) {
     stub[3] = (uint32_t)(fn >> 32);
     return bs_patch_text_quad(target, stub);
 }
+// ★ v7.0.137：探针点位统一装钩器——必须「先做 trampoline 再打桩」。
+//   v7.0.132~136 的 bug：probe 四钩子把原入口地址直接存进 g_lua_*_orig，
+//   而 bs_install_abs_stub 会把该入口原地改写成 `ldr x16,#8; br x16`，
+//   于是 hook 里调 g_lua_*_orig 又跳回 hook 自己 -> 无限递归 -> 线程 100% CPU，
+//   脚本在 begin load script（密集 lua_push 阶段）永久卡死，并把 App 拖到
+//   scene-create watchdog 超时被杀。此函数把「拷原指令 -> 指向 trampoline -> 打桩」
+//   收成唯一路径，杜绝再漏 trampoline。
+//   返回 0 = 成功（*out_orig = trampoline）；-1 = 跳过（原因已记日志）。
+static int bs_install_probe_stub(uintptr_t site, uintptr_t hook_fn,
+                                 int n_insns, const char *name,
+                                 void **out_orig) {
+    if (!site) { bs_log("[probe] skip %s off=0 (unresolved)", name); return -1; }
+    void *tramp = bs_make_trampoline(site, n_insns);
+    if (!tramp) {
+        bs_log("[probe] skip %s: trampoline rejected (pc-relative in first %d insns)",
+               name, n_insns);
+        return -1;
+    }
+    if (bs_install_abs_stub(site, hook_fn) != 0) {
+        bs_log("[probe] skip %s: abs_stub patch failed", name);
+        return -1;
+    }
+    if (out_orig) *out_orig = tramp;
+    bs_log("[probe] hook %s OK (tramp=%p)", name, tramp);
+    return 0;
+}
+
 
 // ★ v7.0.136：_check_user_script_operate 入口（16B 绝对桩 + 4 条原指令 trampoline）
 static void *g_check_oper_tramp = 0;
@@ -13670,58 +13720,57 @@ static void bs_install_probe_hooks(uintptr_t base) {
         return;
     }
     bs_install_check_oper_hook(base);   // ★ v7.0.136：want-run 投递点（Agent 主循环线程内消费）
-    // 校验入口字节（1.3.0 实测：pushinteger/pushnil 都是 ldr x8,[x0,#0x10] = 0xf9400808；
-    //  createtable = 0xa9bd57f6；pushstring = 0xa9be4ff4）——不符只跳过该点
-    // ★ v7.0.134：off==0 时不读 base+0（那是 Mach-O magic 0xfeedfacf，日志会误导）
+    // ★ v7.0.137：四个 lua 点位全部改走 bs_install_probe_stub（先 trampoline 再打桩）。
+    //   入口字节校验保持不变（不符只跳过该点），但 g_lua_*_orig 一律指向 trampoline，
+    //   绝不指向被改写的原入口——否则 hook 内转发会跳回自身无限递归。
+    //   1.3.0 实测首指令：pushinteger/pushnil = ldr x8,[x0,#0x10] = 0xf9400808；
+    //                    createtable = 0xa9bd57f6；pushstring = 0xa9be4ff4
     #define BS_FIRST_AT(off) ((off) ? *(volatile uint32_t *)(base + (off)) : 0u)
-    uintptr_t p = base + OFF_LUA_PUSHINTEGER;
-    if (OFF_LUA_PUSHINTEGER && (*(volatile uint32_t *)p) == 0xf9400808u) {
-        g_lua_pushinteger_orig = (int (*)(void *, long long))p;
-        if (bs_install_abs_stub(p, (uintptr_t)&bs_lua_pushinteger_hook) == 0)
-            bs_log("[probe] hook lua_pushinteger @+%#lx OK", (unsigned long)OFF_LUA_PUSHINTEGER);
-        else bs_log("[probe] hook lua_pushinteger @+%#lx FAIL", (unsigned long)OFF_LUA_PUSHINTEGER);
-    } else if (OFF_LUA_PUSHINTEGER) {
+    void *o = 0;
+
+    if (OFF_LUA_PUSHINTEGER && BS_FIRST_AT(OFF_LUA_PUSHINTEGER) == 0xf9400808u) {
+        if (bs_install_probe_stub(base + OFF_LUA_PUSHINTEGER,
+                                  (uintptr_t)&bs_lua_pushinteger_hook, 4,
+                                  "lua_pushinteger", &o) == 0)
+            g_lua_pushinteger_orig = (int (*)(void *, long long))o;
+    } else {
         bs_log("[probe] skip lua_pushinteger off=%#lx first=0x%08x",
                (unsigned long)OFF_LUA_PUSHINTEGER, BS_FIRST_AT(OFF_LUA_PUSHINTEGER));
-    } else {
-        bs_log("[probe] skip lua_pushinteger off=0 (unresolved)");
     }
-    p = base + OFF_LUA_CREATETABLE;
-    if (OFF_LUA_CREATETABLE && (*(volatile uint32_t *)p) == 0xa9bd57f6u) {
-        g_lua_createtable_orig = (void (*)(void *, int, int))p;
-        if (bs_install_abs_stub(p, (uintptr_t)&bs_lua_createtable_hook) == 0)
-            bs_log("[probe] hook lua_createtable @+%#lx OK", (unsigned long)OFF_LUA_CREATETABLE);
-        else bs_log("[probe] hook lua_createtable @+%#lx FAIL", (unsigned long)OFF_LUA_CREATETABLE);
-    } else if (OFF_LUA_CREATETABLE) {
+
+    o = 0;
+    if (OFF_LUA_CREATETABLE && BS_FIRST_AT(OFF_LUA_CREATETABLE) == 0xa9bd57f6u) {
+        if (bs_install_probe_stub(base + OFF_LUA_CREATETABLE,
+                                  (uintptr_t)&bs_lua_createtable_hook, 4,
+                                  "lua_createtable", &o) == 0)
+            g_lua_createtable_orig = (void (*)(void *, int, int))o;
+    } else {
         bs_log("[probe] skip lua_createtable off=%#lx first=0x%08x",
                (unsigned long)OFF_LUA_CREATETABLE, BS_FIRST_AT(OFF_LUA_CREATETABLE));
-    } else {
-        bs_log("[probe] skip lua_createtable off=0 (unresolved)");
     }
-    p = base + OFF_LUA_PUSHNIL;
-    if (OFF_LUA_PUSHNIL && (*(volatile uint32_t *)p) == 0xf9400808u) {
-        g_lua_pushnil_orig = (void (*)(void *))p;
-        if (bs_install_abs_stub(p, (uintptr_t)&bs_lua_pushnil_hook) == 0)
-            bs_log("[probe] hook lua_pushnil @+%#lx OK", (unsigned long)OFF_LUA_PUSHNIL);
-        else bs_log("[probe] hook lua_pushnil @+%#lx FAIL", (unsigned long)OFF_LUA_PUSHNIL);
-    } else if (OFF_LUA_PUSHNIL) {
+
+    o = 0;
+    if (OFF_LUA_PUSHNIL && BS_FIRST_AT(OFF_LUA_PUSHNIL) == 0xf9400808u) {
+        if (bs_install_probe_stub(base + OFF_LUA_PUSHNIL,
+                                  (uintptr_t)&bs_lua_pushnil_hook, 4,
+                                  "lua_pushnil", &o) == 0)
+            g_lua_pushnil_orig = (void (*)(void *))o;
+    } else {
         bs_log("[probe] skip lua_pushnil off=%#lx first=0x%08x",
                (unsigned long)OFF_LUA_PUSHNIL, BS_FIRST_AT(OFF_LUA_PUSHNIL));
-    } else {
-        bs_log("[probe] skip lua_pushnil off=0 (unresolved)");
     }
-    p = base + OFF_LUA_PUSHSTR;
-    if (OFF_LUA_PUSHSTR && (*(volatile uint32_t *)p) == 0xa9be4ff4u) {
-        g_lua_pushstring_orig = (void (*)(void *, const char *))p;
-        if (bs_install_abs_stub(p, (uintptr_t)&bs_lua_pushstring_hook) == 0)
-            bs_log("[probe] hook lua_pushstring @+%#lx OK", (unsigned long)OFF_LUA_PUSHSTR);
-        else bs_log("[probe] hook lua_pushstring @+%#lx FAIL", (unsigned long)OFF_LUA_PUSHSTR);
-    } else if (OFF_LUA_PUSHSTR) {
+
+    o = 0;
+    if (OFF_LUA_PUSHSTR && BS_FIRST_AT(OFF_LUA_PUSHSTR) == 0xa9be4ff4u) {
+        if (bs_install_probe_stub(base + OFF_LUA_PUSHSTR,
+                                  (uintptr_t)&bs_lua_pushstring_hook, 4,
+                                  "lua_pushstring", &o) == 0)
+            g_lua_pushstring_orig = (void (*)(void *, const char *))o;
+    } else {
         bs_log("[probe] skip lua_pushstring off=%#lx first=0x%08x",
                (unsigned long)OFF_LUA_PUSHSTR, BS_FIRST_AT(OFF_LUA_PUSHSTR));
-    } else {
-        bs_log("[probe] skip lua_pushstring off=0 (unresolved)");
     }
+
     // ★ v7.0.133：汇总一行（4 点各自 OK/SKIP 已在上方逐点打；这里给一行总账，装机即知）
     bs_log("[probe] monitor ready=%d (pi=%d pn=%d ct=%d ps=%d)",
            (g_lua_pushinteger_orig != 0) + (g_lua_pushnil_orig != 0) +
