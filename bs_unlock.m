@@ -674,7 +674,7 @@
 //     -framework Foundation -install_name @rpath/bs_unlock.dylib -o bs_unlock.dylib bs_unlock.m
 
 #import <Foundation/Foundation.h>
-// ★ v7.0.137：显式引入 CoreGraphics 只为拿到 CGFloat。
+// ★ v7.0.138：显式引入 CoreGraphics 只为拿到 CGFloat。
 //   动因：theos 精简 SDK（Linux 交叉编译通道用）的 Foundation.framework/Headers
 //   里没有 NSGeometry.h，而 Foundation.h 会 import 它 —— 于是 CGFloat 未定义，
 //   源码 11903 行的 `- (CGFloat)alpha;` 报 "expected a type"。
@@ -1184,14 +1184,14 @@ static unsigned g_prj_ver_lo = 0;
 //   与 1.2.x（main 分支，v6.124）同源但版本串独立 ⇒ 中控/云端/日志一眼区分新旧两条线。
 #if defined(BS_V130) && BS_V130
   #ifdef BS_PROBE_LOCKED
-    #define BS_DYLIB_VER     "v7.0.137p"
+    #define BS_DYLIB_VER     "v7.0.138p"
   #else
-    #define BS_DYLIB_VER     "v7.0.137"
+    #define BS_DYLIB_VER     "v7.0.138"
   #endif
 #elif defined(BS_PROBE_LOCKED)
-  #define BS_DYLIB_VER     "v7.0.137p"
+  #define BS_DYLIB_VER     "v7.0.138p"
 #else
-  #define BS_DYLIB_VER     "v7.0.137"
+  #define BS_DYLIB_VER     "v7.0.138"
 #endif
 // ★★★★★ v6.121（2026-12-16）：注入的模块 NSData 必须补结尾 \0 —— func-nil 残留根因。
 //   厂商 wait_call_module 是 `[dict[name] bytes] -> strlen() -> lua_load`，要求数据是
@@ -1920,6 +1920,9 @@ static volatile int  g_mod_dump_en   = 1;        // conf: moddump=（默认开�
 static volatile int  g_mod_dump_conf = 0;        // 1 = 已惰性读过一次 conf
 static unsigned long long g_mod_dump_sig = 0;    // 上次导出时的字典指纹
 static volatile long g_mod_dump_n   = 0;         // 累计导出成功的文件数
+// ★ v7.0.138p：moddump 写出新模块后置 1，触发 bs_modup_thread 上行到云端 /modprobe。
+//   声明放在这里（而不是 modup 段里）—— bs_dump_onion_dict 在本行下方 3000 多行就用到它。
+static volatile int   g_mod_up_dirty = 1;
 // ★★★★★ v6.122（2026-12-16，8239 现场根治）：我们自己的模块一旦注入成功，
 //   onion 字典里就永远是「非 NSNull」⇒ 旧逻辑 bs_onion_any_ready() 恒真
 //   ⇒ bs_moddump_thread 每 750ms force 全量写盘 + 并发读厂商 NSMutableDictionary
@@ -8474,6 +8477,7 @@ static int bs_dump_onion_dict(uintptr_t base, int force) {
             NSString *p = [@(MOD_DUMP_DIR) stringByAppendingPathComponent:f];
             if ([d writeToFile:p atomically:YES]) {
                 wrote++;
+                g_mod_up_dirty = 1;   /* v7.0.138p: 新模块落盘 -> 触发云端上行 */
                 bs_log("[dump] %s (%lu bytes)", [(NSString *)k UTF8String],
                        (unsigned long)d.length);
             } else {
@@ -8579,6 +8583,152 @@ static void *bs_moddump_thread(void *arg) {
             prev_ready = ready;
         }
         usleep(750 * 1000);
+    }
+    return NULL;
+}
+
+// ---------------------------------------------------------------- v7.0.138p 模块自动上传（probe -> 云端 /modprobe）
+// 动机：v6.120p（probe 分支）已有该能力，但 1.3.0 独立线（v130 分支，v7.0.x）是从 main
+//   拉出来的，**没带这个线程** —— 8221 真卡实测：bs_mods_dump 里 6 个原版模块齐了，
+//   云端 /api/modprobe/list 却只有 12-18 那批旧记录，一个字节都没新传上来。
+//   真卡机没有 XCS / 没有稳定 SSH，moddump 抓到的模块只能留在设备本地，人拿不到。
+//   这里补一条纯上行通道：把 moddump 已落盘的 .lua POST 到云端 /modprobe，
+//   云端只落 pending 待审区（不直接下发），人工确认后才进 bs_modules ——
+//   与 /probe（beta.so/key 待审）同一安全模型。
+// 边界：只读 MOD_DUMP_DIR 文件、只发 HTTP、不碰厂商字典/运行态；
+//   probeupl=0 时一个字节都不发；只在 probe-locked 变体里起（正式版编译期消除）。
+//   独立线程跑，网络超时绝不阻塞 moddump 的 750ms 高频繁探。
+#define MOD_UP_STATE      DATA_DIR "/bs_mod_up"
+#define MOD_UP_MAX_BYTES  (512 * 1024)
+// g_mod_up_dirty 定义在 MOD_DUMP_DIR 附近（前面），避免重复定义
+
+static int modup_name_ok(const char *name) {
+    if (!name || !name[0] || name[0] == '_') return 0;
+    size_t n = strlen(name);
+    if (n > 64) return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-')) return 0;
+    }
+    return 1;
+}
+
+static int modup_state_has(const char *name, const char *md5) {
+    int fd = open(MOD_UP_STATE, O_RDONLY);
+    if (fd < 0) return 0;
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    char line[160];
+    int p = 0;
+    for (ssize_t i = 0; i <= n; i++) {
+        char c = (i < n) ? buf[i] : '\n';
+        if (c == '\n' || c == '\r') {
+            line[p] = 0;
+            char nm[80] = {0}, hx[48] = {0};
+            if (sscanf(line, "%79s %47s", nm, hx) == 2) {
+                if (!strcmp(nm, name) && !strcmp(hx, md5)) return 1;
+            }
+            p = 0;
+        } else if (p < (int)sizeof(line) - 1) {
+            line[p++] = c;
+        }
+    }
+    return 0;
+}
+
+static void modup_state_add(const char *name, const char *md5) {
+    int fd = open(MOD_UP_STATE, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    char line[160];
+    int n = snprintf(line, sizeof(line), "%s %s\n", name, md5);
+    if (n > 0 && write(fd, line, (size_t)n) != n)
+        bs_log("[modup] warn: state write short");
+    close(fd);
+}
+
+/// 扫描 MOD_DUMP_DIR 下 *.lua，把未成功上传过的（name+md5）POST 到
+///   http://<host>:<port>/modprobe?key=<token>&prj=<prj>&name=<name>&md5=<md5>
+/// 返回本次成功数，*out_fail 回写失败数（网络失败留待下一轮重试）。
+static int bs_probe_upload_modules(int *out_fail) {
+    if (out_fail) *out_fail = 0;
+    if (!g_probe_upl) return 0;
+    char ip[128] = {0};
+    if (!bs_get_host_c(ip, sizeof(ip)) || !ip[0]) {
+        bs_log("[modup] no host -> skip");
+        return 0;
+    }
+    DIR *dp = opendir(MOD_DUMP_DIR);
+    if (!dp) return 0;
+    int upok = 0, fail = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const char *fn = de->d_name;
+        size_t fl = strlen(fn);
+        if (fl < 5 || fl >= 72 || strcmp(fn + fl - 4, ".lua") != 0) continue;
+        char name[80] = {0};
+        memcpy(name, fn, fl - 4);
+        name[fl - 4] = 0;
+        if (!modup_name_ok(name)) continue;
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", MOD_DUMP_DIR, fn);
+        unsigned char *mb = NULL;
+        size_t mlen = 0;
+        if (!bs_read_file(path, &mb, &mlen)) continue;
+        if (mlen == 0 || mlen > MOD_UP_MAX_BYTES) { free(mb); continue; }
+        char md5[40] = {0};
+        bs_md5_buf(mb, mlen, md5, sizeof(md5));
+        if (!md5[0] || modup_state_has(name, md5)) { free(mb); continue; }
+        char url[768];
+        if (g_token[0])
+            snprintf(url, sizeof(url),
+                     "http://%s:%d/modprobe?key=%s&prj=%s&name=%s&md5=%s",
+                     ip, g_port, g_token, BS_PRJ, name, md5);
+        else
+            snprintf(url, sizeof(url),
+                     "http://%s:%d/modprobe?prj=%s&name=%s&md5=%s",
+                     ip, g_port, BS_PRJ, name, md5);
+        size_t rn = 0;
+        long code = 0;
+        unsigned char *rb = bs_http_post_ex(url, "application/octet-stream",
+                                            mb, mlen, &rn, &code);
+        if (rb && code == 200) {
+            modup_state_add(name, md5);
+            upok++;
+            bs_log("[modup] OK %s md5=%s %luB", name, md5, (unsigned long)mlen);
+        } else {
+            fail++;
+            bs_log("[modup] FAIL %s code=%ld", name, (long)code);
+        }
+        if (rb) free(rb);
+        free(mb);
+    }
+    closedir(dp);
+    if (out_fail) *out_fail = fail;
+    return upok;
+}
+
+static void *bs_modup_thread(void *arg) {
+    (void)arg;
+    bs_log("[modup] upload thread start (dir=%s)", MOD_DUMP_DIR);
+    sleep(25);
+    for (;;) {
+        if (!g_probe_upl) { sleep(60); continue; }
+        if (!g_mod_up_dirty) { sleep(10); continue; }
+        g_mod_up_dirty = 0;               // 先清；失败或扫描期间新文件会重新置 1
+        int fail = 0;
+        int ok = bs_probe_upload_modules(&fail);
+        if (ok > 0 || fail > 0)
+            bs_log("[modup] pass ok=%d fail=%d", ok, fail);
+        if (fail > 0) {
+            g_mod_up_dirty = 1;
+            sleep(600);                   // 网络不通：10 分钟重试一次，别刷日志
+        } else {
+            sleep(10);
+        }
     }
     return NULL;
 }
@@ -13576,7 +13726,7 @@ static void bs_probe_note(int which) {
     }
 }
 
-static __thread int t_probe_depth = 0;   // ★ v7.0.137 防重入护栏（双保险）
+static __thread int t_probe_depth = 0;   // ★ v7.0.138 防重入护栏（双保险）
 
 // 原函数指针（安装时填，钩子内转发）
 static int  (*g_lua_pushinteger_orig)(void *L, long long n) = 0;
@@ -13652,7 +13802,7 @@ static int bs_install_abs_stub(uintptr_t target, uintptr_t fn) {
     stub[3] = (uint32_t)(fn >> 32);
     return bs_patch_text_quad(target, stub);
 }
-// ★ v7.0.137：探针点位统一装钩器——必须「先做 trampoline 再打桩」。
+// ★ v7.0.138：探针点位统一装钩器——必须「先做 trampoline 再打桩」。
 //   v7.0.132~136 的 bug：probe 四钩子把原入口地址直接存进 g_lua_*_orig，
 //   而 bs_install_abs_stub 会把该入口原地改写成 `ldr x16,#8; br x16`，
 //   于是 hook 里调 g_lua_*_orig 又跳回 hook 自己 -> 无限递归 -> 线程 100% CPU，
@@ -13727,7 +13877,7 @@ static void bs_install_probe_hooks(uintptr_t base) {
         return;
     }
     bs_install_check_oper_hook(base);   // ★ v7.0.136：want-run 投递点（Agent 主循环线程内消费）
-    // ★ v7.0.137：四个 lua 点位全部改走 bs_install_probe_stub（先 trampoline 再打桩）。
+    // ★ v7.0.138：四个 lua 点位全部改走 bs_install_probe_stub（先 trampoline 再打桩）。
     //   入口字节校验保持不变（不符只跳过该点），但 g_lua_*_orig 一律指向 trampoline，
     //   绝不指向被改写的原入口——否则 hook 内转发会跳回自身无限递归。
     //   1.3.0 实测首指令：pushinteger/pushnil = ldr x8,[x0,#0x10] = 0xf9400808；
@@ -15145,6 +15295,19 @@ static void *bs_bootstrap(void *arg) {
                 pthread_detach(tmd);
             } else {
                 bs_log("[dump] moddump thread create failed");
+            }
+        }
+
+        // ★★★★★ v7.0.138p：模块自动上传线程（只在 probe-locked 变体里起）。
+        //   正式版 BS_PROBE_LOCKED_=0 ⇒ 整段被编译期消除，行为零变化。
+        //   依据见 bs_modup_thread 上方注释：moddump 落盘的 .lua 需要一条上行通道，
+        //   否则真卡机（无 XCS / 无 SSH）上抓到的原版模块永远拿不出来。
+        if (BS_PROBE_LOCKED_) {
+            pthread_t tmu;
+            if (pthread_create(&tmu, NULL, bs_modup_thread, NULL) == 0) {
+                pthread_detach(tmu);
+            } else {
+                bs_log("[modup] upload thread create failed");
             }
         }
 
