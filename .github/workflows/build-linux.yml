@@ -1,11 +1,16 @@
 name: build-dylib-linux
-# ★ v7.0.137 备选通道：macos runner 在低信誉新账号上排队 15 分钟后被回收（runner_name 空 / steps=0）。
-#   Linux 上 clang 支持 -target arm64-apple-ios，配 theos SDK + ld64.lld 即可产出真 Mach-O。
+# ★ v7.0.137 备选通道：macos runner 在低信誉新账号上排队 15 分钟后被回收（runner_name='' / steps=0）。
+#   Linux clang 支持 -target arm64-apple-ios，配 theos SDK + ld64.lld 可产出真 Mach-O。
 #   公开仓库 ubuntu runner 免费且排队快。
 on:
   workflow_dispatch:
   push:
     branches: [ v130-linux ]
+
+env:
+  IOS_MIN: "13.0"
+  SDK_VER: "15.6"
+  SDK_NAME: "iPhoneOS15.6.sdk"
 
 jobs:
   build:
@@ -18,51 +23,55 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld llvm
-          echo "--- versions ---"
-          clang --version
-          which ld64.lld ld.lld lld || true
-          ls -l /usr/bin/ld64.lld /usr/lib/llvm-*/bin/ld64.lld 2>/dev/null || true
+          echo "--- clang ---"; clang --version
+          echo "--- ld64.lld ---"; ls -l /usr/bin/ld64.lld* /usr/lib/llvm-*/bin/ld64.lld 2>/dev/null || true
 
       - name: Fetch theos iOS SDK
         run: |
           set -euo pipefail
           git clone --depth 1 https://github.com/theos/sdks /tmp/sdks
-          ls /tmp/sdks
-          test -f /tmp/sdks/iPhoneOS15.6.sdk/usr/lib/libSystem.tbd
-          echo "SDK OK: $(du -sh /tmp/sdks/iPhoneOS15.6.sdk | cut -f1)"
+          SDK=/tmp/sdks/${{ env.SDK_NAME }}
+          test -f "$SDK/usr/lib/libSystem.tbd"
+          test -f "$SDK/System/Library/Frameworks/Foundation.framework/Foundation.tbd"
+          echo "SDK OK: $(du -sh "$SDK" | cut -f1)"
+          echo "SDKSettings:"; python3 -c "import json;d=json.load(open('$SDK/SDKSettings.json'));print(d.get('Version'),d.get('CanonicalName'))"
 
       - name: Toolchain smoke test (tiny dylib)
         run: |
           set -euo pipefail
-          SDK=/tmp/sdks/iPhoneOS15.6.sdk
-          LLD=$(ls /usr/lib/llvm-*/bin/ld64.lld /usr/bin/ld64.lld 2>/dev/null | head -1)
-          echo "LD64=$LLD"
-          test -n "$LLD" || { echo "FATAL: ld64.lld not found"; exit 1; }
+          SDK=/tmp/sdks/${{ env.SDK_NAME }}
+          MIN=${{ env.IOS_MIN }}
+          VER=${{ env.SDK_VER }}
           cat > /tmp/t.c <<'EOF'
           int probe_smoke(void) { return 42; }
           EOF
-          clang -target arm64-apple-ios13.0 \
+          # 说明：-fuse-ld=lld 让 clang 按 apple target 自动选 ld64.lld 并补 -platform_version；
+          #       若仍缺，下面的 -Wl,-platform_version 兜底。绝不能传绝对路径给 -fuse-ld，
+          #       那会让 clang 走 generic 链接路径、丢掉 -platform_version/-arch。
+          clang -target arm64-apple-ios${MIN} \
             -isysroot "$SDK" -I "$SDK/usr/include" \
             -F "$SDK/System/Library/Frameworks" \
-            -dynamiclib -O2 -w -fuse-ld="$LLD" \
+            -dynamiclib -O2 -w -fuse-ld=lld \
+            -Wl,-arch,arm64 \
+            -Wl,-platform_version,ios,${MIN},${VER} \
             /tmp/t.c -o /tmp/t.dylib
           file /tmp/t.dylib
           ls -l /tmp/t.dylib
-          echo "$LLD" > /tmp/lld_path.txt
 
       - name: Build bs_unlock.dylib (arm64-apple-ios)
         run: |
           set -euo pipefail
-          SDK=/tmp/sdks/iPhoneOS15.6.sdk
-          LLD=$(cat /tmp/lld_path.txt)
-          V130="-DBS_V130=1"
-          echo "extra=$V130 lld=$LLD"
-          clang -target arm64-apple-ios13.0 \
+          SDK=/tmp/sdks/${{ env.SDK_NAME }}
+          MIN=${{ env.IOS_MIN }}
+          VER=${{ env.SDK_VER }}
+          clang -target arm64-apple-ios${MIN} \
             -isysroot "$SDK" \
             -I "$SDK/usr/include" \
             -F "$SDK/System/Library/Frameworks" \
-            -dynamiclib -O2 -w -fuse-ld="$LLD" \
-            $V130 \
+            -dynamiclib -O2 -w -fuse-ld=lld \
+            -Wl,-arch,arm64 \
+            -Wl,-platform_version,ios,${MIN},${VER} \
+            -DBS_V130=1 \
             -framework Foundation -framework Security \
             -install_name @rpath/bs_unlock.dylib \
             bs_unlock.m fishhook.c -o bs_unlock.dylib
@@ -99,13 +108,14 @@ jobs:
       - name: Check version string + v137 patch markers
         run: |
           set -euo pipefail
+          echo "--- version strings ---"
           strings -a bs_unlock.dylib | grep -E "v7\.0\.1[0-9]{2}" | head -5 || true
           strings -a bs_unlock.dylib | grep -q "v7.0.137" || { echo "FATAL: v7.0.137 not in binary"; exit 1; }
           grep -q "bs_install_probe_stub" bs_unlock.m
           grep -q "t_probe_depth" bs_unlock.m
           echo "source patch present"
 
-      - name: sha256 + size
+      - name: sha256 + md5 + size
         run: |
           sha256sum bs_unlock.dylib
           md5sum bs_unlock.dylib
